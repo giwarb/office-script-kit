@@ -1,0 +1,13 @@
+{
+  "name": "office-script-kit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Office Scripts 用メタ命令セット(src/meta-ops.ts)とローカルテスト環境",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test \"dist/tests/**/*.test.js\""
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3"
+  }
+}
