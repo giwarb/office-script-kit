@@ -8,16 +8,17 @@
 
 | ID | タイトル | 状態 | エージェント |
 | --- | --- | --- | --- |
-| T001 | クラウドテスト実行の土台と疎通確認 | 実装中 | implementer: a850364105383c752 / reviewer: - |
-
 ## 待機中
 
 | ID | タイトル | 依存 |
 | --- | --- | --- |
-| T003 | メタ命令インタプリタの TDD 実装(以降複数タスクに分割) | T001, T002 |
+| T004 | 書き込み系 + メタ命令(writeRange / setFormulas / fillFormulaColumn / appendRows / clearRange / assert / comment / addCellComment) | T003 |
+| T005 | 構造系 + 整形系 + getLayoutMap / captureRangeImage | T004 |
+| T006 | 集計・応用系 + クラウド統合テスト itest.ps1(ping-cloud の後片付け改善含む) | T005 |
 
 ## 完了
 
 | ID | タイトル | 結果 |
 | --- | --- | --- |
+| T001 | クラウドテスト実行の土台と疎通確認 | レビュー 1 ラウンドで OK。payload 往復含む完全疎通を実測確認。should 2 件(Invoke-Flow の古いコメント → T003 に、ping-cloud の SPO 後片付け → T006 に申し送り) |
 | T002 | ローカルテスト環境(ExcelScript モック + node:test) | レビュー 1 ラウンドで OK。テスト 14 件パス。should 1 件(tests/README.md のコマンド記載)と nit 1 件(activeSheetName のリネーム追従)は T003 に申し送り |

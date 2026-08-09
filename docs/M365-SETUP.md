@@ -1,0 +1,116 @@
+# M365 セットアップ
+
+このドキュメントは、`tools/` 配下のクラウド疎通ツール(`ping-cloud.ps1` 等)を動かすために必要な
+M365 テナント側の構成手順をまとめたものです。**公開リポジトリのため、テナント固有の値(ID・URL・
+sig・トークン)はここに書きません。** 実際の値は `office-script-kit.settings.json`(gitignore 済)
+に設定してください。書式は `office-script-kit.settings.sample.json` を参照。
+
+## 全体構成
+
+```
+ローカル PC (tools/*.ps1)
+  │  Graph API (PKCE 対話サインイン)
+  ▼
+Entra ID アプリ登録 ── SharePoint Online サイト(Documents ライブラリ)
+  │                                   ▲
+  │  HTTP POST (source/drive/file/scriptSource/scriptDrive/scriptId/parameterJson)
+  ▼                                   │
+Power Automate フロー(HTTP トリガー) ─┘ Excel Online (Business): スクリプトの実行 (RunScriptProdV2)
+  │
+  ▼
+応答アクション(スクリプトの戻り値をそのまま返す)
+```
+
+## 1. Entra ID アプリ登録
+
+1. Entra 管理センター(または Azure Portal)でアプリを新規登録する
+2. **サポートされているアカウントの種類**: このテナントのみ(シングルテナント)で問題ない
+3. **リダイレクト URI**: プラットフォームは「モバイルとデスクトップアプリケーション」を選び、
+   `https://login.microsoftonline.com/common/oauth2/nativeclient` を登録する
+   (`office-script-kit.settings.json` の `RedirectUri` と一致させること)
+4. 「詳細設定」→「パブリック クライアント フローを許可する」を **有効化**する
+   (PKCE ベースの対話サインインで動くパブリッククライアントのため、クライアントシークレットは不要)
+5. 「API のアクセス許可」→ Microsoft Graph → **委任されたアクセス許可**を追加する
+   - `Sites.ReadWrite.All`(SPO のサイト情報・drive・ファイルの読み書き)
+   - `offline_access`(リフレッシュトークンの発行。`tools/lib/GraphAuth.ps1` が使用)
+   - 組織のポリシーにより管理者の同意が必要な場合は同意させる
+6. 登録後の「アプリケーション (クライアント) ID」と「ディレクトリ (テナント) ID」を控え、
+   `office-script-kit.settings.json` の `ClientId` / `TenantId` に設定する
+
+## 2. SharePoint Online サイト
+
+1. テスト専用の SPO サイト(チーム サイト等)を 1 つ用意する。本番データが入っているサイトは
+   使わないこと(疎通確認ツールはファイルの作成・実行を伴う)
+2. サイトの既定のドキュメントライブラリ(表示名は `Documents` または `ドキュメント`。テナントの
+   既定言語による)をそのまま使う。追加のライブラリ作成は不要
+3. アップロード先フォルダ `office-script-kit/` はツール(`tools\Publish-SpoFile.ps1`)が
+   初回実行時に自動作成する。手動作成は不要
+4. サイトのホスト名(例 `contoso.sharepoint.com`)とサイトパス(例 `/sites/TestSite001`)を
+   それぞれ `office-script-kit.settings.json` の `SiteHost` / `TestSitePath` に設定する
+
+## 3. Power Automate フロー
+
+構成済みで変更不可の前提(brief 記載)。新規に作る場合の構成は以下の通り。
+
+1. **トリガー**: 「要求時に HTTP 要求を受信する」(HTTP トリガー)
+   - 要求本文の JSON スキーマは次のキーを持つオブジェクト(すべて文字列):
+     `source`, `drive`, `file`, `scriptSource`, `scriptDrive`, `scriptId`, `parameterJson`
+   - 認証は追加設定せず、生成されるトリガー URL の `sig` クエリパラメータに委ねる
+2. **アクション**: Excel Online (Business) コネクタの「スクリプトの実行 (ビジネス)」
+   (`RunScriptProdV2`)
+   - `Source` = トリガー本文の `source`
+   - `Drive` = トリガー本文の `drive`
+   - `File` = トリガー本文の `file`
+   - `Script Source` = トリガー本文の `scriptSource`
+   - `Script Drive` = トリガー本文の `scriptDrive`
+   - `Script` = トリガー本文の `scriptId`
+     (**2026-08-10 実験で確定**: `scriptId` は `.osts` の drive item ID をそのまま渡す形が
+     通る。`ms-officescript://sharepoint_itemlink/<itemId>` 形式は
+     `"Script identifier format was invalid."` で拒否される。詳細は docs/TESTING.md 参照)
+   - `ScriptParameters` に相当する入力へ `parameterJson` を渡す。**2026-08-10 確定**:
+     `@json(coalesce(triggerBody()?['parameterJson'], '{}'))` で正しく機能する
+     (`triggerBody()?['parameterJson']` を JSON 変換せず素通しすると、RunScriptProdV2 が
+     `415 (The request entity's media type 'text/plain' is not supported)` で失敗する不具合が
+     あったため、`json()` 変換を追加して解決した)。トリガー側のスキーマが `parameterJson` を
+     文字列型と定義しているため、`coalesce` の既定値 `'{}'` を含め、クライアント側は常に
+     **有効な JSON 文字列**(最低でも `'{}'`)を送る必要がある(空文字列は `json('')` が
+     失敗するため不可。`tools\Invoke-Flow.ps1` はこれを自動的に正規化する)。この設定のまま
+     `payload` を含む呼び出しも正しく動作することを確認済み(下記参照)。
+   - `payload` 引数がスクリプトに渡らない問題(2026-08-10 に発見)は、**フロー側ではなく
+     `.osts` の `parameterInfo` に `originalParameterOrder` が欠けていたことが原因**と判明し、
+     解決済み。フロー自体の追加修正は不要だった。詳細な切り分け結果と `.osts` の正しい
+     フィールド構成は docs/TESTING.md の「RunScriptProdV2 パラメータの受け渡し形式」を参照
+3. **アクション**: 「応答」
+   - ステータス コード: 200
+   - 本文: 直前の RunScriptProdV2 アクションの出力(スクリプトの戻り値)をそのまま設定する
+4. フロー保存後、トリガーの「HTTP POST の URL のコピー」で取得した呼び出し URL
+   (`sig` を含む)を `office-script-kit.settings.json` の `TestFlowEndpoint` に設定する
+
+## 4. 設定ファイルの用意
+
+1. `office-script-kit.settings.sample.json` をコピーして `office-script-kit.settings.json` を作成する
+   (リポジトリルート直下。gitignore 済でコミットされない)
+2. 上記手順で取得した値を埋める:
+
+   | キー | 値の出所 |
+   | --- | --- |
+   | `ClientId` | 手順1で登録した Entra アプリのクライアント ID |
+   | `TenantId` | テナント ID |
+   | `SiteHost` | SPO サイトのホスト名 |
+   | `RedirectUri` | 手順1で登録したリダイレクト URI(通常は sample と同じ値) |
+   | `TestSitePath` | SPO サイトのパス(例 `/sites/TestSite001`) |
+   | `TestDocumentsLibraryUrl` | ドキュメントライブラリの相対 URL(参考情報。実際の解決は Graph で行う) |
+   | `TestFlowEndpoint` | 手順3で取得したフロー呼び出し URL(sig 含む) |
+
+## 5. 初回の対話サインイン
+
+`tools\ping-cloud.ps1`(または `tools\lib\GraphAuth.ps1` の `Get-GraphAccessToken`)を初めて実行すると、
+埋め込みの WebBrowser コントロールでサインイン画面が表示されます。対象テナントのアカウントで
+サインインしてください(既定タイムアウト 300 秒)。
+
+成功するとトークンがリポジトリルートの `graph-token-cache.json`(gitignore 済)に Windows DPAPI で
+保護されて保存され、以降の実行ではリフレッシュトークンによる自動更新のみが行われます
+(再度サインイン画面が出ることはありません)。
+
+トークンをリセットして再サインインしたい場合は `-ResetToken` スイッチを付けて実行してください
+(例: `tools\ping-cloud.ps1 -ResetToken`)。
