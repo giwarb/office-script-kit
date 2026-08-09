@@ -27,6 +27,14 @@ interface ParsedAddress {
   colEnd: number;
 }
 
+/** MockWorksheet が保持する結合セル領域(0-based の絶対行・列範囲)。 */
+interface MergedArea {
+  rowStart: number;
+  rowEnd: number;
+  colStart: number;
+  colEnd: number;
+}
+
 /** 列文字("A", "Z", "AA" 等)を 0-based の列インデックスに変換する。 */
 function columnLettersToIndex(letters: string): number {
   let result = 0;
@@ -242,6 +250,88 @@ export class MockRange implements ExcelScript.Range {
     const c = this.colStart + column;
     return new MockRange(this.sheet, r, c, r, c);
   }
+
+  /** レンジ内の指定列(0-based、このレンジ内での相対位置)を返す。 */
+  getColumn(column: number): ExcelScript.Range {
+    const c = this.colStart + column;
+    return new MockRange(this.sheet, this.rowStart, c, this.rowEnd, c);
+  }
+
+  getWorksheet(): ExcelScript.Worksheet {
+    return this.sheet;
+  }
+
+  /**
+   * 値・書式をクリアする。このモックでは "contents"(値・数式のみ)、
+   * "formats"(フォント色・塗り・表示形式のみ)、"all"(両方)のみ対応する
+   * (本プロジェクトが実際に使う3種類。他の ClearApplyTo 値は未対応)。
+   */
+  clear(applyTo?: ExcelScript.RangeClearApplyTo): void {
+    const mode = applyTo === undefined ? "all" : applyTo;
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      for (let c = this.colStart; c <= this.colEnd; c++) {
+        if (mode === "contents" || mode === "all") {
+          this.sheet._clearValue(r, c);
+        }
+        if (mode === "formats" || mode === "all") {
+          this.sheet._clearFormat(r, c);
+        }
+      }
+    }
+  }
+
+  /**
+   * このレンジに重なる結合セル領域を返す。重なりが無ければ undefined
+   * (実際の ExcelScript の Range.getMergedAreas() の仕様どおり)。
+   */
+  getMergedAreas(): ExcelScript.RangeAreas | undefined {
+    const areas = this.sheet._getMergedAreasOverlapping(this.rowStart, this.colStart, this.rowEnd, this.colEnd);
+    if (areas.length === 0) {
+      return undefined;
+    }
+    const ranges = areas.map((a) => new MockRange(this.sheet, a.rowStart, a.colStart, a.rowEnd, a.colEnd));
+    return new MockRangeAreas(this.sheet, ranges);
+  }
+
+  /**
+   * このレンジのセルを1つの結合セルにする。across: true は行ごとに個別結合。
+   * テスト用フィクスチャ(MERGED_CELL 検証)として最小限のみ実装する。
+   */
+  merge(across?: boolean): void {
+    if (across) {
+      for (let r = this.rowStart; r <= this.rowEnd; r++) {
+        this.sheet._addMergedArea(r, this.colStart, r, this.colEnd);
+      }
+    } else {
+      this.sheet._addMergedArea(this.rowStart, this.colStart, this.rowEnd, this.colEnd);
+    }
+  }
+}
+
+/**
+ * Range.getMergedAreas() の戻り値。本プロジェクトで使うメンバ(getAreas/
+ * getAreaCount/getAddress)だけを実装する。
+ */
+class MockRangeAreas implements ExcelScript.RangeAreas {
+  private sheet: MockWorksheet;
+  private ranges: MockRange[];
+
+  constructor(sheet: MockWorksheet, ranges: MockRange[]) {
+    this.sheet = sheet;
+    this.ranges = ranges;
+  }
+
+  getAreas(): ExcelScript.Range[] {
+    return this.ranges.slice();
+  }
+
+  getAreaCount(): number {
+    return this.ranges.length;
+  }
+
+  getAddress(): string {
+    return this.ranges.map((r) => r.getAddress()).join(", ");
+  }
 }
 
 /**
@@ -357,6 +447,8 @@ export class MockWorksheet implements ExcelScript.Worksheet {
   private fillColors: Map<string, string> = new Map();
   private numberFormats: Map<string, string> = new Map();
   private tables: MockTable[] = [];
+  private mergedAreas: MergedArea[] = [];
+  private comments: Map<string, MockComment> = new Map();
 
   constructor(workbook: MockWorkbook, name: string) {
     this.workbook = workbook;
@@ -441,7 +533,68 @@ export class MockWorksheet implements ExcelScript.Worksheet {
     return table;
   }
 
+  /**
+   * 指定セルにコメントを追加する。cellAddress が単一セルでない場合は
+   * 実際の ExcelScript(InvalidArgument)と同様にエラーにする。
+   */
+  addComment(cellAddress: ExcelScript.Range | string, content: string, contentType?: ExcelScript.CommentContentType): ExcelScript.Comment {
+    let row: number;
+    let col: number;
+    if (typeof cellAddress === "string") {
+      const parsed = parseAddress(cellAddress, this.name);
+      if (parsed.sheetName !== this.name) {
+        throw new Error(
+          "MockWorksheet.addComment(): アドレスのシート名 '" + parsed.sheetName +
+            "' が現在のシート '" + this.name + "' と一致しません。"
+        );
+      }
+      row = parsed.rowStart;
+      col = parsed.colStart;
+      if (parsed.rowStart !== parsed.rowEnd || parsed.colStart !== parsed.colEnd) {
+        throw new Error("MockWorksheet.addComment(): cellAddress は単一セルを指定してください: " + cellAddress);
+      }
+    } else {
+      if (cellAddress.getRowCount() !== 1 || cellAddress.getColumnCount() !== 1) {
+        throw new Error("MockWorksheet.addComment(): cellAddress は単一セルを指定してください: " + cellAddress.getAddress());
+      }
+      row = cellAddress.getRowIndex();
+      col = cellAddress.getColumnIndex();
+    }
+    const comment = new MockComment(content, contentType || "plain");
+    this.comments.set(row + "," + col, comment);
+    return comment;
+  }
+
   // --- 以下は MockRange / テストコードから使う内部ヘルパー(ExcelScript API ではない) ---
+
+  _clearValue(row: number, col: number): void {
+    this.values.delete(row + "," + col);
+    this.formulas.delete(row + "," + col);
+  }
+
+  _clearFormat(row: number, col: number): void {
+    this.fontColors.delete(row + "," + col);
+    this.bold.delete(row + "," + col);
+    this.fillColors.delete(row + "," + col);
+    this.numberFormats.delete(row + "," + col);
+  }
+
+  _addMergedArea(rowStart: number, colStart: number, rowEnd: number, colEnd: number): void {
+    this.mergedAreas.push({ rowStart: rowStart, colStart: colStart, rowEnd: rowEnd, colEnd: colEnd });
+  }
+
+  /** このシートに登録済みの結合領域のうち、指定した矩形と重なるものだけを返す。 */
+  _getMergedAreasOverlapping(rowStart: number, colStart: number, rowEnd: number, colEnd: number): MergedArea[] {
+    return this.mergedAreas.filter(function (a) {
+      return a.rowStart <= rowEnd && a.rowEnd >= rowStart && a.colStart <= colEnd && a.colEnd >= colStart;
+    });
+  }
+
+  /** テスト用ヘルパー: 指定セルに付いたコメント本文を取得する(ExcelScript API ではない)。 */
+  _getCommentText(row: number, col: number): string | undefined {
+    const c = this.comments.get(row + "," + col);
+    return c ? c.getContent() : undefined;
+  }
 
   _getValue(row: number, col: number): ExcelScript.CellValue {
     const v = this.values.get(row + "," + col);
@@ -560,6 +713,70 @@ export class MockTable implements ExcelScript.Table {
       throw new Error("MockTable.getRangeBetweenHeaderAndTotal(): テーブル '" + this.name + "' にデータ行がありません。");
     }
     return new MockRange(this.sheet, dataRowStart, this.colStart, this.rowEnd, this.colEnd);
+  }
+
+  getRowCount(): number {
+    return this.rowEnd - this.rowStart + 1 - (this.hasHeaders ? 1 : 0);
+  }
+
+  addRow(index?: number, values?: ExcelScript.CellValue[]): void {
+    this.addRows(index, values ? [values] : undefined);
+  }
+
+  /**
+   * index 省略/null/-1 は末尾追加。それ以外はデータ本体内(0-based)への
+   * 挿入とし、挿入位置以降の既存行をシート上で下にシフトしてから書き込む。
+   * 本プロジェクトの appendRows は末尾追加のみ使うが、実際の
+   * ExcelScript.Table.addRows の index 引数もサポートしておく。
+   */
+  addRows(index?: number, values?: ExcelScript.CellValue[][]): void {
+    if (!values || values.length === 0) {
+      return;
+    }
+    const dataRowCount = this.getRowCount();
+    const insertOffset =
+      index === undefined || index === null || index === -1
+        ? dataRowCount
+        : Math.max(0, Math.min(index, dataRowCount));
+    const dataStartRow = this.hasHeaders ? this.rowStart + 1 : this.rowStart;
+    const insertRow = dataStartRow + insertOffset;
+    const rowsToInsert = values.length;
+
+    if (insertOffset < dataRowCount) {
+      for (let r = this.rowEnd; r >= insertRow; r--) {
+        for (let c = this.colStart; c <= this.colEnd; c++) {
+          this.sheet._setValue(r + rowsToInsert, c, this.sheet._getValue(r, c));
+          this.sheet._setFormula(r + rowsToInsert, c, this.sheet._getFormula(r, c));
+        }
+      }
+    }
+    for (let i = 0; i < rowsToInsert; i++) {
+      const row = values[i];
+      for (let c = 0; c <= this.colEnd - this.colStart; c++) {
+        this.sheet._setValue(insertRow + i, this.colStart + c, c < row.length ? row[c] : "");
+      }
+    }
+    this.rowEnd += rowsToInsert;
+  }
+}
+
+/** Worksheet.addComment() が返すコメントモック。本プロジェクトで使う面(getContent)だけを実装する。 */
+class MockComment implements ExcelScript.Comment {
+  private content: string;
+  private contentType: ExcelScript.CommentContentType;
+
+  constructor(content: string, contentType: ExcelScript.CommentContentType) {
+    this.content = content;
+    this.contentType = contentType;
+  }
+
+  getContent(): string {
+    return this.content;
+  }
+
+  /** テスト用ヘルパー: コンテンツ種別を取得する(ExcelScript API ではない)。 */
+  _getContentType(): ExcelScript.CommentContentType {
+    return this.contentType;
   }
 }
 

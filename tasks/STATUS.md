@@ -8,11 +8,12 @@
 
 | ID | タイトル | 状態 | エージェント |
 | --- | --- | --- | --- |
+| T004 | 書き込み系 + メタ命令の TDD 実装 | レビュー中 | implementer: aaf1dc929cbe75557 / reviewer: a038135a65c77924c |
+
 ## 待機中
 
 | ID | タイトル | 依存 |
 | --- | --- | --- |
-| T004 | 書き込み系 + メタ命令(writeRange / setFormulas / fillFormulaColumn / appendRows / clearRange / assert / comment / addCellComment) | T003 |
 | T005 | 構造系 + 整形系 + getLayoutMap / captureRangeImage | T004 |
 | T006 | 集計・応用系 + クラウド統合テスト itest.ps1(ping-cloud の後片付け改善含む) | T005 |
 

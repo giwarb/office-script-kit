@@ -103,19 +103,48 @@ A1 形式のアドレス解決(`sheet.getRange(address)`)は以下をサポー�
 だけでは書けない(そのようなテストはクラウド側の統合テスト — T001 の
 `tools/` — に委ねる)。
 
-### src/meta-ops.ts のスケルトン
+**この制約が数式エコーバックのテストに与える影響**(T004 で `setFormulas`
+/ `fillFormulaColumn` を実装した際の申し送り): docs/SPEC.md の原則4は
+「数式系命令は計算値をエコーバックする」ことを求めているが、モックが
+数式を評価しない以上、エコーバックされる `values` は常に書き込み前の
+空文字列(またはその列に既にあった値)のままになる。そのため
+`tests/meta-ops.set-formulas.test.ts` / `tests/meta-ops.fill-formula-column.test.ts`
+のエコーバックのテストは、「計算結果が正しい値になっている」ことではなく
+以下の2点だけを検証する:
 
-現時点(T002)では以下のみを実装している。詳細は docs/SPEC.md の
-「インタプリタ骨格」を参照。
+- 書き込んだ**数式文字列**が `getFormulas()` で読み戻せること(構文の保持)
+- レスポンスの `preview`(エコーバック用フィールド)に、書き込んだセルの
+  アドレスと `getValues()` の読み戻し結果が含まれる、という**仕組み自体**
+  が動くこと(値そのものの正しさは検証できない)
+
+数式の計算結果(先頭数セル/3行が意図した値になっているか)を検証する
+テストは、このモックの制約上ローカルでは書けない。クラウド側の統合テスト
+(T001 の `tools/`)に委ねる。
+
+### src/meta-ops.ts の実装状況
+
+骨格(T002)は以下のとおり。詳細は docs/SPEC.md の「インタプリタ骨格」を参照。
 
 - payload の JSON パース(失敗時はクラッシュせず、`_parse` という合成 id
   を持つ結果1件のエラー封筒を返す)
 - リクエスト封筒の受理(`ops` / `options` の取り出し)
 - `dispatch()`: 未知の `op` には `UNKNOWN_OP` エラーを投げる
-  (個々の命令ハンドラは T003 以降で `dispatch()` の `switch` に追加していく)
+  (個々の命令ハンドラは `dispatch()` の `switch` に追加していく)
 - `results` + `summary` を持つレスポンス封筒の生成
 - `options.stopOnError`(デフォルト `true`)に従い、失敗後の後続 op を
   `skipped: true` として結果に積む
+
+命令ハンドラの実装状況(タスク単位。詳細は各タスクの
+`tasks/T0xx-*/report.md` を参照):
+
+- T003: A群(観察系)6命令 — `getWorkbookInfo` / `getSheetSchema` /
+  `readRange` / `scanFormulaErrors` / `sampleRows` / `findCells`
+- T004: B群(書き込み系)5命令 — `writeRange` / `setFormulas` /
+  `fillFormulaColumn` / `appendRows` / `clearRange`、および F群(メタ)
+  3命令 — `assert` / `comment` / `addCellComment`。dryRun・MERGED_CELL・
+  シート名自動クオート・数式エコーバックの横断的な原則もここで実装
+- 未実装(以降のタスク): C群(構造系)/ D群(整形系)/ E群(集計・応用系)、
+  `getLayoutMap` / `captureRangeImage`
 
 ## テストの追加方法
 

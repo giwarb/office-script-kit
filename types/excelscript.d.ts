@@ -20,6 +20,18 @@ declare namespace ExcelScript {
   /** シートの可視性。VeryHidden は UI からは再表示できない非表示状態。 */
   type SheetVisibility = "Visible" | "Hidden" | "VeryHidden";
 
+  /**
+   * Range.clear() の対象。公式リファレンス(excelscript.clearapplyto.yml)には
+   * このほか "hyperlinks"/"removeHyperlinks"/"resetContents" もあるが、
+   * 本プロジェクトが使うのは "all"/"contents"/"formats" の3つ(docs/SPEC.md
+   * clearRange 参照)なので、型としては全メンバを宣言しつつ実装側では
+   * その3つのみを許可する。
+   */
+  type RangeClearApplyTo = "all" | "contents" | "formats" | "hyperlinks" | "removeHyperlinks" | "resetContents";
+
+  /** Worksheet.addComment() 等が受け取るコメント本文の種別。本プロジェクトは "plain" のみ使う。 */
+  type CommentContentType = "plain" | "mention";
+
   interface Workbook {
     /** ブック内の全ワークシートを取得する。 */
     getWorksheets(): Worksheet[];
@@ -33,6 +45,11 @@ declare namespace ExcelScript {
     getNames(): NamedItem[];
     /** 定義名を追加する。reference は数式文字列("=Sheet1!$A$1:$B$2" 等)。 */
     addNamedItem(name: string, reference: string, comment?: string): NamedItem;
+  }
+
+  interface Comment {
+    /** コメント本文(プレーンテキスト)を取得する。 */
+    getContent(): string;
   }
 
   interface Worksheet {
@@ -61,6 +78,13 @@ declare namespace ExcelScript {
     getTable(name: string): Table | undefined;
     /** 指定範囲(ヘッダ含む)からテーブルを作成する。名前は自動採番、setName で変更する。 */
     addTable(address: string, hasHeaders: boolean): Table;
+    /**
+     * 指定セルにコメントを追加する。cellAddress が単一セルでない範囲の場合は
+     * 例外(InvalidArgument)になる(公式リファレンス
+     * excelscript.worksheet.yml の addComment 参照)。contentType 省略時は
+     * "plain"。
+     */
+    addComment(cellAddress: Range | string, content: string, contentType?: CommentContentType): Comment;
   }
 
   interface Range {
@@ -102,6 +126,39 @@ declare namespace ExcelScript {
      * 詳細は tasks/T003-interpreter-observation/report.md 参照)。
      */
     getCell(row: number, column: number): Range;
+    /** レンジ内の指定列(0-based、このレンジ内での相対位置)を取得する(実在の bulk API)。 */
+    getColumn(column: number): Range;
+    /** このレンジが属するワークシートを取得する。 */
+    getWorksheet(): Worksheet;
+    /**
+     * レンジの値・書式をクリアする。applyTo 省略時は "all"(実在 API 上の
+     * 既定値。公式リファレンスに明記はないが、本プロジェクトでは
+     * clearRange の `what` を必須パラメータにしているため省略時の挙動には
+     * 依存しない)。
+     */
+    clear(applyTo?: RangeClearApplyTo): void;
+    /**
+     * このレンジに重なる結合セル領域を返す。結合が無ければ undefined
+     * (公式リファレンス excelscript.range.yml の getMergedAreas 参照:
+     * 「RangeAreas オブジェクトが存在しない場合は undefined を返す」)。
+     */
+    getMergedAreas(): RangeAreas | undefined;
+    /** レンジのセルを1つの結合セルにする。across: true で行ごとに個別結合。 */
+    merge(across?: boolean): void;
+  }
+
+  /**
+   * 複数の矩形範囲(結合セル領域など)をまとめて表すオブジェクト。
+   * 本プロジェクトでは Range.getMergedAreas() の戻り値としてのみ使う。
+   * 公式リファレンスにあるメンバのうち、実際に使う面だけを宣言している。
+   */
+  interface RangeAreas {
+    /** この RangeAreas を構成する矩形レンジの一覧を取得する。 */
+    getAreas(): Range[];
+    /** 矩形レンジの数を取得する。 */
+    getAreaCount(): number;
+    /** シート名込みの A1 形式アドレス(複数矩形はカンマ区切り)を取得する。 */
+    getAddress(): string;
   }
 
   interface RangeFormat {
@@ -148,6 +205,12 @@ declare namespace ExcelScript {
     getHeaderRowRange(): Range;
     /** ヘッダ行を除いたデータ本体のレンジを取得する。 */
     getRangeBetweenHeaderAndTotal(): Range;
+    /** テーブルのデータ行数(ヘッダ・集計行は含まない)を取得する。 */
+    getRowCount(): number;
+    /** テーブルに1行追加する。index 省略/null/-1 は末尾に追加。 */
+    addRow(index?: number, values?: CellValue[]): void;
+    /** テーブルに複数行追加する。index 省略/null/-1 は末尾に追加。 */
+    addRows(index?: number, values?: CellValue[][]): void;
   }
 
   interface NamedItem {

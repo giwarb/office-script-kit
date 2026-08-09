@@ -118,7 +118,7 @@ function main(workbook: ExcelScript.Workbook, payload: string): string {
 
 function dispatch(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): unknown {
   switch (op.op) {
-    // A. 観察系(docs/SPEC.md 参照)。B〜F 群のハンドラは以降のタスクで追加していく。
+    // A. 観察系(docs/SPEC.md 参照)。
     case "getWorkbookInfo":
       return getWorkbookInfo(workbook);
     case "getSheetSchema":
@@ -131,6 +131,24 @@ function dispatch(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptio
       return sampleRows(workbook, op);
     case "findCells":
       return findCells(workbook, op);
+    // B. 書き込み系(docs/SPEC.md 参照)。C〜E 群のハンドラは以降のタスクで追加していく。
+    case "writeRange":
+      return writeRange(workbook, op, options);
+    case "setFormulas":
+      return setFormulas(workbook, op, options);
+    case "fillFormulaColumn":
+      return fillFormulaColumn(workbook, op, options);
+    case "appendRows":
+      return appendRows(workbook, op, options);
+    case "clearRange":
+      return clearRange(workbook, op, options);
+    // F. メタ(docs/SPEC.md 参照)。
+    case "assert":
+      return assertOp(workbook, op);
+    case "comment":
+      return commentOp(op);
+    case "addCellComment":
+      return addCellComment(workbook, op);
     default:
       throw metaError("UNKNOWN_OP", "未知の命令です: " + op.op, "対応している op 名か確認してください。");
   }
@@ -850,6 +868,802 @@ function columnIndexToLetters(index: number): string {
 /** シート名 + 0-based 行・列インデックスから "Sheet1!B3" 形式のアドレス文字列を組み立てる。 */
 function cellAddress(sheetName: string, rowIndex: number, colIndex: number): string {
   return sheetName + "!" + columnIndexToLetters(colIndex) + (rowIndex + 1);
+}
+
+// ---- B. 書き込み系ハンドラ(docs/SPEC.md 参照)----
+//
+// 横断的な設計原則(docs/SPEC.md「AIにとって使いやすいブック操作の原則」)を
+// この節にまとめて実装する:
+//   - dryRun: options.dryRun: true のとき実際の書き込みをスキップし、
+//     結果に "何をするはずだったか" を返す(全ハンドラで dryRun: boolean を
+//     結果に含めて一貫させる)
+//   - MERGED_CELL: 結合セルの非アンカー部分への書き込みをエラーにする
+//     (checkMergedCellWrite)
+//   - シート名の自動クオート: 数式内の空白入りシート名を自動でシングル
+//     クオートする(autoQuoteSheetNames)
+//   - 数式エコーバック: setFormulas/fillFormulaColumn は書き込み後に
+//     getValues() で読み戻した値を結果に含める(echoFirstCells)。モックは
+//     数式を評価しないため、実際の計算値ではなく「書き込みが保持され
+//     読み戻せること」の確認に留まる(tests/README.md 参照)
+
+function isDryRun(options: MetaOptions): boolean {
+  return !!(options && options.dryRun);
+}
+
+interface WriteRangeResult {
+  address: string;
+  rowCount: number;
+  columnCount: number;
+  dryRun: boolean;
+}
+
+function writeRange(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): WriteRangeResult {
+  const target = requireString(op, "target");
+  const grid = requireValuesGrid(op, "values");
+  const resolved = resolveWriteRange(workbook, target, grid.rowCount, grid.colCount);
+  checkMergedCellWrite(resolved.range, resolved.sheetName);
+
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    resolved.range.setValues(grid.arr);
+  }
+  return {
+    address: resolved.range.getAddress(),
+    rowCount: grid.rowCount,
+    columnCount: grid.colCount,
+    dryRun: dryRun,
+  };
+}
+
+// setFormulas のエコーバックで読み戻す先頭セル数。「先頭数セル分」
+// (docs/SPEC.md)の具体値として本プロジェクトが定めた定数。
+var SET_FORMULAS_ECHO_MAX_CELLS = 5;
+
+interface SetFormulasResult {
+  address: string;
+  rowCount: number;
+  columnCount: number;
+  dryRun: boolean;
+  preview: EchoCell[];
+}
+
+function setFormulas(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): SetFormulasResult {
+  const target = requireString(op, "target");
+  const grid = requireFormulasGrid(op, "formulas");
+  const resolved = resolveWriteRange(workbook, target, grid.rowCount, grid.colCount);
+  checkMergedCellWrite(resolved.range, resolved.sheetName);
+
+  const quoted = grid.arr.map(function (row) {
+    return row.map(function (f) { return autoQuoteSheetNames(f); });
+  });
+
+  const dryRun = isDryRun(options);
+  var preview: EchoCell[] = [];
+  if (!dryRun) {
+    resolved.range.setFormulas(quoted);
+    preview = echoFirstCells(resolved.range, resolved.sheetName, SET_FORMULAS_ECHO_MAX_CELLS);
+  }
+  return {
+    address: resolved.range.getAddress(),
+    rowCount: grid.rowCount,
+    columnCount: grid.colCount,
+    dryRun: dryRun,
+    preview: preview,
+  };
+}
+
+// fillFormulaColumn のエコーバック行数。docs/SPEC.md 「結果に先頭3行の
+// 計算値をエコーバック」を固定値として実装する。
+var FILL_FORMULA_COLUMN_ECHO_ROWS = 3;
+
+interface FillFormulaColumnResult {
+  sheet: string;
+  table?: string;
+  headerName: string;
+  column: string;
+  address: string;
+  rowCount: number;
+  dryRun: boolean;
+  preview: EchoCell[];
+}
+
+function fillFormulaColumn(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): FillFormulaColumnResult {
+  const sheetName = requireString(op, "sheet");
+  const headerName = requireString(op, "headerName");
+  const formulaTemplate = requireString(op, "formula");
+  const tableParam = op.table;
+  const sheet = resolveWorksheet(workbook, sheetName);
+
+  var dataRange: ExcelScript.Range;
+  var tableName: string | undefined;
+
+  if (typeof tableParam === "string" && tableParam.length > 0) {
+    const found = findTable(workbook, tableParam);
+    if (!found) {
+      throw metaError(
+        "TABLE_NOT_FOUND",
+        "テーブル '" + tableParam + "' が見つかりません。",
+        "getWorkbookInfo でテーブル一覧を確認してください。"
+      );
+    }
+    if (found.sheet.getName() !== sheetName) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "テーブル '" + tableParam + "' はシート '" + sheetName + "' に属していません(所属: '" + found.sheet.getName() + "')。",
+        "sheet にテーブルの所属シート名を指定してください。"
+      );
+    }
+    var headerValues: ExcelScript.CellValue[];
+    try {
+      headerValues = found.table.getHeaderRowRange().getValues()[0];
+    } catch (e) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "テーブル '" + tableParam + "' はヘッダを持たないため headerName で列を特定できません。",
+        "テーブルにヘッダ行がある場合のみ headerName を使えます。"
+      );
+    }
+    const colOffset = findHeaderColumnOffset(headerValues, headerName);
+    if (colOffset < 0) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "テーブル '" + tableParam + "' に列 '" + headerName + "' が見つかりません。",
+        "sampleRows でテーブルの列名を確認してください。"
+      );
+    }
+    try {
+      dataRange = found.table.getRangeBetweenHeaderAndTotal().getColumn(colOffset);
+    } catch (e) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "テーブル '" + tableParam + "' にデータ行がありません。",
+        "先にデータ行を追加してから fillFormulaColumn を呼んでください。"
+      );
+    }
+    tableName = tableParam;
+  } else {
+    const used = sheet.getUsedRange();
+    if (!used) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "シート '" + sheetName + "' にデータがありません。",
+        "先に writeRange でヘッダとデータを作成してから fillFormulaColumn を呼んでください。"
+      );
+    }
+    const headerRowValues = used.getValues()[0];
+    const colOffset = findHeaderColumnOffset(headerRowValues, headerName);
+    if (colOffset < 0) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "シート '" + sheetName + "' に列 '" + headerName + "' が見つかりません(1行目をヘッダとして探索しています)。",
+        "getSheetSchema や sampleRows でヘッダ名を確認してください。"
+      );
+    }
+    const fullColumn = used.getColumn(colOffset);
+    if (fullColumn.getRowCount() <= 1) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "シート '" + sheetName + "' の列 '" + headerName + "' にデータ行がありません(ヘッダ行のみ)。",
+        "先にデータ行を追加してから fillFormulaColumn を呼んでください。"
+      );
+    }
+    dataRange = fullColumn.getCell(1, 0);
+    if (fullColumn.getRowCount() > 2) {
+      const lastCell = fullColumn.getCell(fullColumn.getRowCount() - 1, 0);
+      const startAddr = columnIndexToLetters(dataRange.getColumnIndex()) + (dataRange.getRowIndex() + 1);
+      const endAddr = columnIndexToLetters(lastCell.getColumnIndex()) + (lastCell.getRowIndex() + 1);
+      dataRange = sheet.getRange(startAddr + ":" + endAddr);
+    }
+  }
+
+  checkMergedCellWrite(dataRange, sheetName);
+
+  const rowCount = dataRange.getRowCount();
+  const baseFormula = autoQuoteSheetNames(formulaTemplate);
+  const formulas: string[][] = [];
+  for (let r = 0; r < rowCount; r++) {
+    formulas.push([shiftFormulaRows(baseFormula, r)]);
+  }
+
+  const dryRun = isDryRun(options);
+  var preview: EchoCell[] = [];
+  if (!dryRun) {
+    dataRange.setFormulas(formulas);
+    preview = echoFirstCells(dataRange, sheetName, FILL_FORMULA_COLUMN_ECHO_ROWS);
+  }
+
+  const result: FillFormulaColumnResult = {
+    sheet: sheetName,
+    headerName: headerName,
+    column: columnIndexToLetters(dataRange.getColumnIndex()),
+    address: dataRange.getAddress(),
+    rowCount: rowCount,
+    dryRun: dryRun,
+    preview: preview,
+  };
+  if (tableName !== undefined) {
+    result.table = tableName;
+  }
+  return result;
+}
+
+/** ヘッダ値配列から headerName と一致する列の 0-based オフセットを探す。見つからなければ -1。 */
+function findHeaderColumnOffset(headerValues: ExcelScript.CellValue[], headerName: string): number {
+  for (let i = 0; i < headerValues.length; i++) {
+    if (String(headerValues[i]) === headerName) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+interface AppendRowsResult {
+  target: { sheet: string } | { table: string };
+  address?: string;
+  addedRowCount: number;
+  dryRun: boolean;
+}
+
+function appendRows(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): AppendRowsResult {
+  const grid = requireValuesGrid(op, "values");
+  const tableParam = op.table;
+  const sheetParam = op.sheet;
+  const dryRun = isDryRun(options);
+
+  if (typeof tableParam === "string" && tableParam.length > 0) {
+    const found = findTable(workbook, tableParam);
+    if (!found) {
+      throw metaError(
+        "TABLE_NOT_FOUND",
+        "テーブル '" + tableParam + "' が見つかりません。",
+        "getWorkbookInfo でテーブル一覧を確認してください。"
+      );
+    }
+    if (!dryRun) {
+      found.table.addRows(-1, grid.arr);
+    }
+    return { target: { table: tableParam }, addedRowCount: grid.rowCount, dryRun: dryRun };
+  }
+
+  if (typeof sheetParam === "string" && sheetParam.length > 0) {
+    const sheet = resolveWorksheet(workbook, sheetParam);
+    const used = sheet.getUsedRange();
+    const startRow0 = used ? used.getRowIndex() + used.getRowCount() : 0;
+    const startCol0 = used ? used.getColumnIndex() : 0;
+    const startAddr = columnIndexToLetters(startCol0) + (startRow0 + 1);
+    const endAddr = columnIndexToLetters(startCol0 + grid.colCount - 1) + (startRow0 + grid.rowCount);
+    var range: ExcelScript.Range;
+    try {
+      range = sheet.getRange(startAddr === endAddr ? startAddr : startAddr + ":" + endAddr);
+    } catch (e) {
+      throw metaError("INVALID_RANGE", "追記先レンジの算出に失敗しました: " + startAddr + ":" + endAddr);
+    }
+    if (!dryRun) {
+      range.setValues(grid.arr);
+    }
+    return { target: { sheet: sheetParam }, address: range.getAddress(), addedRowCount: grid.rowCount, dryRun: dryRun };
+  }
+
+  throw metaError(
+    "INVALID_PARAMS",
+    "'sheet' か 'table' のいずれかを指定してください。",
+    "op に \"sheet\": \"Sheet1\" または \"table\": \"テーブル名\" を追加してください。"
+  );
+}
+
+interface ClearRangeResult {
+  address: string;
+  what: string;
+  dryRun: boolean;
+}
+
+function clearRange(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): ClearRangeResult {
+  const target = requireString(op, "target");
+  // 破壊的操作のため、既定値には倒さず明示指定を必須にする
+  // (docs/SPEC.md の表で他の任意パラメータと異なり "?" が付いていない
+  // ことからも、この命令に限り必須パラメータとして解釈した)。
+  const what = requireEnum(op, "what", ["contents", "formats", "all"]);
+  const range = resolveTargetRange(workbook, target);
+
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    range.clear(what as ExcelScript.RangeClearApplyTo);
+  }
+  return { address: range.getAddress(), what: what, dryRun: dryRun };
+}
+
+// ---- B群共通ヘルパー ----
+
+interface WriteTarget {
+  range: ExcelScript.Range;
+  sheetName: string;
+}
+
+/**
+ * target を書き込み先レンジに解決する。target が単一セル(コロン無し)の
+ * 場合は values/formulas の寸法から範囲を自動決定し、target が明示範囲
+ * (コロン有り)の場合は寸法が一致するか検証して不一致なら SIZE_MISMATCH を
+ * 投げる(docs/SPEC.md writeRange 参照。setFormulas にも同じ規約を適用する)。
+ */
+function resolveWriteRange(workbook: ExcelScript.Workbook, target: string, rowCount: number, colCount: number): WriteTarget {
+  const parsed = splitTarget(target, workbook.getActiveWorksheet().getName());
+  const sheet = resolveWorksheet(workbook, parsed.sheetName);
+  const isExplicitRange = parsed.rangeAddress.indexOf(":") >= 0;
+
+  if (!isExplicitRange) {
+    var anchor: ExcelScript.Range;
+    try {
+      anchor = sheet.getRange(parsed.rangeAddress);
+    } catch (e) {
+      throw metaError(
+        "INVALID_RANGE",
+        "不正なターゲットです: " + target,
+        "A1 形式(例 'A1' や 'A1:B10')で指定してください。"
+      );
+    }
+    if (rowCount === 1 && colCount === 1) {
+      return { range: anchor, sheetName: parsed.sheetName };
+    }
+    const startRow0 = anchor.getRowIndex();
+    const startCol0 = anchor.getColumnIndex();
+    const startAddr = columnIndexToLetters(startCol0) + (startRow0 + 1);
+    const endAddr = columnIndexToLetters(startCol0 + colCount - 1) + (startRow0 + rowCount);
+    try {
+      return { range: sheet.getRange(startAddr + ":" + endAddr), sheetName: parsed.sheetName };
+    } catch (e) {
+      throw metaError(
+        "INVALID_RANGE",
+        "書き込み範囲の算出に失敗しました: " + startAddr + ":" + endAddr,
+        "target またはデータの寸法を見直してください。"
+      );
+    }
+  }
+
+  var range: ExcelScript.Range;
+  try {
+    range = sheet.getRange(parsed.rangeAddress);
+  } catch (e) {
+    throw metaError(
+      "INVALID_RANGE",
+      "不正なターゲットです: " + target,
+      "A1 形式(例 'A1' や 'A1:B10')で指定してください。"
+    );
+  }
+  if (range.getRowCount() !== rowCount || range.getColumnCount() !== colCount) {
+    throw metaError(
+      "SIZE_MISMATCH",
+      "対象範囲(" + range.getRowCount() + "x" + range.getColumnCount() + ")と書き込むデータの寸法(" +
+        rowCount + "x" + colCount + ")が一致しません: " + target,
+      "target を左上セルのみの指定にするか、データの寸法を range に合わせてください。"
+    );
+  }
+  return { range: range, sheetName: parsed.sheetName };
+}
+
+/**
+ * 書き込み対象レンジに結合セルの一部だけが含まれる場合に MERGED_CELL を
+ * 投げる(docs/SPEC.md 原則8)。Range.getMergedAreas() はレンジ単位の
+ * 一括呼び出し(セル単位ループではない)なので、書き込み系ハンドラ1回の
+ * 呼び出しにつき1回だけ実行すれば済む。
+ *
+ * 判定は「結合領域全体が書き込み範囲に完全に含まれているか」で行う
+ * (アンカーだけが範囲内にあるかどうかではない)。T004 レビュー Round 1
+ * [should] 指摘: 当初はアンカーの包含だけを見ており、結合領域の一部が
+ * 書き込み範囲からはみ出すケース(例: 結合領域 A1:B2 に対して書き込み範囲
+ * A1:C1 — アンカー A1 は範囲内だが結合領域の残り B2 が範囲外)を検出できて
+ * いなかった。「結合領域全体を含む範囲に対してのみ書き込みを許可する」
+ * ルールに強化することで、非アンカーセル単体への書き込み(旧来のケース)も
+ * このはみ出しケースも同じ条件式で検出できる(結合領域が範囲に完全に
+ * 含まれていれば、アンカーも自動的に範囲に含まれるため)。
+ */
+function checkMergedCellWrite(range: ExcelScript.Range, sheetName: string): void {
+  const mergedAreas = range.getMergedAreas();
+  if (!mergedAreas) {
+    return;
+  }
+  const areas = mergedAreas.getAreas();
+  const rStart = range.getRowIndex();
+  const rEnd = rStart + range.getRowCount() - 1;
+  const cStart = range.getColumnIndex();
+  const cEnd = cStart + range.getColumnCount() - 1;
+  for (let i = 0; i < areas.length; i++) {
+    const a = areas[i];
+    const mergeRowStart = a.getRowIndex();
+    const mergeRowEnd = mergeRowStart + a.getRowCount() - 1;
+    const mergeColStart = a.getColumnIndex();
+    const mergeColEnd = mergeColStart + a.getColumnCount() - 1;
+    const fullyContained =
+      mergeRowStart >= rStart && mergeRowEnd <= rEnd && mergeColStart >= cStart && mergeColEnd <= cEnd;
+    if (!fullyContained) {
+      throw metaError(
+        "MERGED_CELL",
+        "書き込み対象範囲に結合セルの一部だけが含まれています(結合領域全体を含んでいません)。",
+        "アンカーセル " + cellAddress(sheetName, mergeRowStart, mergeColStart) +
+          " を含む結合領域全体(" + a.getAddress() + ")を含む範囲に対して書き込んでください。"
+      );
+    }
+  }
+}
+
+interface EchoCell {
+  address: string;
+  value: ExcelScript.CellValue;
+}
+
+/** レンジの左上から行優先順で最大 maxCells 個のセル(アドレス+値)を読み戻す。数式エコーバック用。 */
+function echoFirstCells(range: ExcelScript.Range, sheetName: string, maxCells: number): EchoCell[] {
+  const rowCount = range.getRowCount();
+  const colCount = range.getColumnCount();
+  const values = range.getValues();
+  const rowIndex0 = range.getRowIndex();
+  const colIndex0 = range.getColumnIndex();
+  const cells: EchoCell[] = [];
+  for (let r = 0; r < rowCount && cells.length < maxCells; r++) {
+    for (let c = 0; c < colCount && cells.length < maxCells; c++) {
+      cells.push({ address: cellAddress(sheetName, rowIndex0 + r, colIndex0 + c), value: values[r][c] });
+    }
+  }
+  return cells;
+}
+
+/**
+ * 数式の構文上の区切り文字(演算子・括弧・引数区切り・レンジ演算子・
+ * クオート類)。autoQuoteSheetNames のシート名候補「ラン」検出は、この
+ * 集合に**含まれない**文字を素通りさせる除外方式で行う(下記参照)。
+ */
+var FORMULA_BOUNDARY_CHARS = "!()+-*/^&=<>,;:{}%\"'";
+
+function isFormulaBoundaryChar(ch: string): boolean {
+  return FORMULA_BOUNDARY_CHARS.indexOf(ch) >= 0;
+}
+
+/**
+ * 数式文字列内の、空白等を含む未クオートのシート名参照にシングルクオートを
+ * 付与する(docs/SPEC.md 原則9)。二重引用符の文字列リテラル("...")と
+ * 既にクオート済みのシート名('...')はそのまま素通りさせ、その外側だけを
+ * 走査する。
+ *
+ * シート名候補の「ラン」検出は、`/[A-Za-z0-9_ ]/` のような ASCII 限定の
+ * 許可リスト方式ではなく、`FORMULA_BOUNDARY_CHARS`(演算子・括弧・区切り・
+ * クオート)に**含まれない**文字は全てラン継続とみなす除外方式にしている
+ * (T004 レビュー Round 1 [must] 対応)。ASCII 限定の許可リスト方式だと、
+ * 空白を含む日本語シート名(例 "売上 集計")の文字("売"等)がそもそも
+ * ランの構成文字として認識されず、自動クオートが機能しなかった。除外方式
+ * なら本プロジェクトの主戦場である日本語シート名はもちろん、その他の
+ * 非ASCII文字を含むシート名も同じロジックでクオートできる。
+ */
+function autoQuoteSheetNames(formula: string): string {
+  if (typeof formula !== "string" || formula.indexOf("!") < 0) {
+    return formula;
+  }
+  var result = "";
+  var i = 0;
+  const n = formula.length;
+  while (i < n) {
+    const ch = formula.charAt(i);
+    if (ch === '"') {
+      const end = skipQuoted(formula, i, '"');
+      result += formula.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === "'") {
+      const end = skipQuoted(formula, i, "'");
+      result += formula.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (isFormulaBoundaryChar(ch)) {
+      result += ch;
+      i++;
+      continue;
+    }
+    var j = i;
+    while (j < n && !isFormulaBoundaryChar(formula.charAt(j))) {
+      j++;
+    }
+    const run = formula.slice(i, j);
+    if (formula.charAt(j) === "!" && /\s/.test(run)) {
+      result += "'" + run.replace(/'/g, "''") + "'";
+    } else {
+      result += run;
+    }
+    i = j;
+  }
+  return result;
+}
+
+/**
+ * formula の row 番目(0-based。0 は基準行=変更なし)の展開formulaを、
+ * fillFormulaColumn の「先頭データ行基準で行方向に自動展開」規則に従って
+ * 生成する(docs/SPEC.md)。実際の ExcelScript には Excel の「フィル
+ * ダウン」に相当する自動調整 API が無いため、相対参照の行番号をこの
+ * インタプリタ自身でオフセットする。絶対参照($行)はオフセットしない。
+ * 名前付き範囲がセル参照と同じ表記(例 "Q1")になっているとこの単純な
+ * 走査では区別できない既知の限界がある(report.md に記録)。
+ */
+function shiftFormulaRows(formula: string, rowOffset: number): string {
+  if (rowOffset === 0) {
+    return formula;
+  }
+  var result = "";
+  var i = 0;
+  const n = formula.length;
+  while (i < n) {
+    const ch = formula.charAt(i);
+    if (ch === '"' || ch === "'") {
+      const end = skipQuoted(formula, i, ch);
+      result += formula.slice(i, end);
+      i = end;
+      continue;
+    }
+    var next = i;
+    while (next < n && formula.charAt(next) !== '"' && formula.charAt(next) !== "'") {
+      next++;
+    }
+    result += shiftFormulaRowsInSegment(formula.slice(i, next), rowOffset);
+    i = next;
+  }
+  return result;
+}
+
+var CELL_REF_PATTERN = /(\$?)([A-Za-z]{1,3})(\$?)([0-9]+)/g;
+
+function shiftFormulaRowsInSegment(segment: string, rowOffset: number): string {
+  return segment.replace(CELL_REF_PATTERN, function (match, colDollar, colLetters, rowDollar, rowDigits, offset) {
+    const before = offset > 0 ? segment.charAt(offset - 1) : "";
+    const afterIndex = offset + match.length;
+    const after = afterIndex < segment.length ? segment.charAt(afterIndex) : "";
+    const boundaryOk = !/[A-Za-z0-9_.]/.test(before) && !/[A-Za-z0-9_.(]/.test(after);
+    if (!boundaryOk || rowDollar === "$") {
+      // 絶対行参照、または識別子の一部(関数名・名前付き範囲等)と区別が
+      // つかない場合はオフセットしない(安全側に倒す)。
+      return match;
+    }
+    const newRow = parseInt(rowDigits, 10) + rowOffset;
+    if (newRow < 1) {
+      return match;
+    }
+    return colDollar + colLetters + rowDollar + String(newRow);
+  });
+}
+
+/** quoteChar (' または ") で始まる引用符区間の終端インデックス(直後の位置)を返す。連続する quoteChar 2つはエスケープとして扱う。 */
+function skipQuoted(text: string, start: number, quoteChar: string): number {
+  var j = start + 1;
+  const n = text.length;
+  while (j < n) {
+    if (text.charAt(j) === quoteChar) {
+      if (text.charAt(j + 1) === quoteChar) {
+        j += 2;
+        continue;
+      }
+      j++;
+      break;
+    }
+    j++;
+  }
+  return j;
+}
+
+interface ValuesGrid {
+  arr: ExcelScript.CellValue[][];
+  rowCount: number;
+  colCount: number;
+}
+
+/** 空でない矩形の2次元配列(セルは string/number/boolean)であることを検証する。writeRange/appendRows の values 用。 */
+function requireValuesGrid(op: MetaOp, name: string): ValuesGrid {
+  const raw = (op as { [key: string]: unknown })[name];
+  validateGridShape(raw, name);
+  const rows = raw as unknown[][];
+  const colCount = rows[0].length;
+  for (let r = 0; r < rows.length; r++) {
+    for (let c = 0; c < rows[r].length; c++) {
+      const v = rows[r][c];
+      if (typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") {
+        throw metaError(
+          "INVALID_PARAMS",
+          "パラメータ '" + name + "' のセル値は文字列/数値/真偽値のいずれかで指定してください(行" + (r + 1) + " 列" + (c + 1) + ")。"
+        );
+      }
+    }
+  }
+  return { arr: rows as ExcelScript.CellValue[][], rowCount: rows.length, colCount: colCount };
+}
+
+interface FormulasGrid {
+  arr: string[][];
+  rowCount: number;
+  colCount: number;
+}
+
+/** 空でない矩形の2次元配列(セルは全て文字列)であることを検証する。setFormulas の formulas 用。 */
+function requireFormulasGrid(op: MetaOp, name: string): FormulasGrid {
+  const raw = (op as { [key: string]: unknown })[name];
+  validateGridShape(raw, name);
+  const rows = raw as unknown[][];
+  const colCount = rows[0].length;
+  for (let r = 0; r < rows.length; r++) {
+    for (let c = 0; c < rows[r].length; c++) {
+      if (typeof rows[r][c] !== "string") {
+        throw metaError(
+          "INVALID_PARAMS",
+          "パラメータ '" + name + "' のセルは数式文字列で指定してください(行" + (r + 1) + " 列" + (c + 1) + ")。"
+        );
+      }
+    }
+  }
+  return { arr: rows as string[][], rowCount: rows.length, colCount: colCount };
+}
+
+/** 空でない矩形の2次元配列(各行の列数が揃っている)かどうかだけを検証する共通部分。 */
+function validateGridShape(raw: unknown, name: string): void {
+  if (!Array.isArray(raw) || raw.length === 0 || !Array.isArray(raw[0]) || raw[0].length === 0) {
+    throw metaError(
+      "INVALID_PARAMS",
+      "パラメータ '" + name + "' は空でない2次元配列で指定してください。",
+      "\"" + name + "\": [[...]] の形式で指定してください。"
+    );
+  }
+  const colCount = (raw[0] as unknown[]).length;
+  for (let r = 0; r < (raw as unknown[]).length; r++) {
+    const row = (raw as unknown[])[r];
+    if (!Array.isArray(row) || row.length !== colCount) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "パラメータ '" + name + "' の各行の列数が揃っていません(行" + (r + 1) + ")。"
+      );
+    }
+  }
+}
+
+/** 必須の enum パラメータ。省略・不正値はどちらも INVALID_PARAMS(clearRange のような破壊的操作でデフォルト値に倒さないためのヘルパー)。 */
+function requireEnum(op: MetaOp, name: string, allowed: string[]): string {
+  const v = (op as { [key: string]: unknown })[name];
+  if (typeof v !== "string" || allowed.indexOf(v) < 0) {
+    throw metaError(
+      "INVALID_PARAMS",
+      "パラメータ '" + name + "' は " + allowed.join("/") + " のいずれかで必須指定してください。",
+      "op に \"" + name + "\": \"" + allowed[0] + "\" のように指定してください。"
+    );
+  }
+  return v;
+}
+
+// ---- F. メタハンドラ(docs/SPEC.md 参照)----
+
+interface AssertResult {
+  conditionType: string;
+  passed: true;
+  message: string;
+}
+
+function assertOp(workbook: ExcelScript.Workbook, op: MetaOp): AssertResult {
+  const condition = (op as { [key: string]: unknown }).condition;
+  if (!condition || typeof condition !== "object" || typeof (condition as { [key: string]: unknown }).type !== "string") {
+    throw metaError(
+      "INVALID_PARAMS",
+      "パラメータ 'condition' は type を含むオブジェクトで指定してください。",
+      "condition: { type: \"sheetExists\", sheet: \"...\" } のように指定してください。"
+    );
+  }
+  const c = condition as { [key: string]: unknown };
+  const type = c.type as string;
+
+  if (type === "sheetExists") {
+    const sheetName = requireConditionString(c, "sheet");
+    if (!workbook.getWorksheet(sheetName)) {
+      throw assertFailed(
+        "シート '" + sheetName + "' が存在しません。",
+        "getWorkbookInfo でシート一覧を確認してください。"
+      );
+    }
+    return { conditionType: type, passed: true, message: "シート '" + sheetName + "' は存在します。" };
+  }
+
+  if (type === "tableExists") {
+    const tableName = requireConditionString(c, "table");
+    if (!findTable(workbook, tableName)) {
+      throw assertFailed(
+        "テーブル '" + tableName + "' が存在しません。",
+        "getWorkbookInfo でテーブル一覧を確認してください。"
+      );
+    }
+    return { conditionType: type, passed: true, message: "テーブル '" + tableName + "' は存在します。" };
+  }
+
+  if (type === "rangeNotEmpty") {
+    const target = requireConditionString(c, "target");
+    const range = resolveTargetRange(workbook, target);
+    const values = range.getValues();
+    const hasValue = values.some(function (row) {
+      return row.some(function (v) { return v !== ""; });
+    });
+    if (!hasValue) {
+      throw assertFailed(
+        "範囲 '" + target + "' は空です。",
+        "readRange や sampleRows で実際のデータ範囲を確認してください。"
+      );
+    }
+    return { conditionType: type, passed: true, message: "範囲 '" + target + "' にはデータがあります。" };
+  }
+
+  if (type === "headerEquals") {
+    const target = requireConditionString(c, "target");
+    const expected = c.headers;
+    if (!Array.isArray(expected)) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "condition.headers は文字列配列で指定してください。",
+        "condition: { type: \"headerEquals\", target: \"Sheet1!A1:C1\", headers: [\"名前\", \"点数\"] } のように指定してください。"
+      );
+    }
+    const range = resolveTargetRange(workbook, target);
+    const actual = range.getValues()[0] || [];
+    const matches =
+      expected.length === actual.length &&
+      expected.every(function (h: unknown, i: number) { return String(actual[i]) === String(h); });
+    if (!matches) {
+      throw assertFailed(
+        "範囲 '" + target + "' のヘッダが期待値と一致しません(期待: [" + expected.join(", ") + "] / 実際: [" + actual.join(", ") + "])。",
+        "readRange で実際のヘッダを確認し、condition.headers を修正してください。"
+      );
+    }
+    return { conditionType: type, passed: true, message: "範囲 '" + target + "' のヘッダは期待値と一致します。" };
+  }
+
+  throw metaError(
+    "INVALID_PARAMS",
+    "condition.type '" + type + "' は未対応です。",
+    "sheetExists/tableExists/rangeNotEmpty/headerEquals のいずれかを指定してください。"
+  );
+}
+
+function assertFailed(message: string, hint: string): MetaErrorLike {
+  return metaError("ASSERT_FAILED", message, hint);
+}
+
+function requireConditionString(condition: { [key: string]: unknown }, name: string): string {
+  const v = condition[name];
+  if (typeof v !== "string" || v.length === 0) {
+    throw metaError(
+      "INVALID_PARAMS",
+      "condition." + name + " は必須の文字列です。",
+      "condition に \"" + name + "\": \"...\" を指定してください。"
+    );
+  }
+  return v;
+}
+
+interface CommentResult {
+  text: string;
+}
+
+function commentOp(op: MetaOp): CommentResult {
+  const text = requireString(op, "text");
+  return { text: text };
+}
+
+interface AddCellCommentResult {
+  address: string;
+  text: string;
+}
+
+function addCellComment(workbook: ExcelScript.Workbook, op: MetaOp): AddCellCommentResult {
+  const target = requireString(op, "target");
+  const text = requireString(op, "text");
+  const range = resolveTargetRange(workbook, target);
+  if (range.getRowCount() !== 1 || range.getColumnCount() !== 1) {
+    throw metaError(
+      "INVALID_RANGE",
+      "addCellComment の target は単一セルを指定してください: " + target,
+      "セル1つのアドレス(例 'Sheet1!A1')を指定してください。"
+    );
+  }
+  const sheet = range.getWorksheet();
+  sheet.addComment(range, text);
+  return { address: range.getAddress(), text: text };
 }
 
 // ---- パラメータ検証ヘルパー(INVALID_PARAMS を共通の仕組みで投げる) ----
