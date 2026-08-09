@@ -192,13 +192,170 @@ export class MockRange implements ExcelScript.Range {
     const end = indexToColumnLetters(this.colEnd) + (this.rowEnd + 1);
     return sheetName + "!" + start + ":" + end;
   }
+
+  getRowIndex(): number {
+    return this.rowStart;
+  }
+
+  getColumnIndex(): number {
+    return this.colStart;
+  }
+
+  getNumberFormats(): string[][] {
+    const rows: string[][] = [];
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      const row: string[] = [];
+      for (let c = this.colStart; c <= this.colEnd; c++) {
+        row.push(this.sheet._getNumberFormat(r, c));
+      }
+      rows.push(row);
+    }
+    return rows;
+  }
+
+  setNumberFormats(numberFormats: string[][]): void {
+    const rowCount = this.getRowCount();
+    const colCount = this.getColumnCount();
+    const dimensionsMatch =
+      numberFormats.length === rowCount && numberFormats.every(function (row) { return row.length === colCount; });
+    if (!dimensionsMatch) {
+      throw new Error("setNumberFormats: 値の寸法がレンジの寸法と一致しません: " + this.getAddress());
+    }
+    for (let r = 0; r < rowCount; r++) {
+      for (let c = 0; c < colCount; c++) {
+        this.sheet._setNumberFormat(this.rowStart + r, this.colStart + c, numberFormats[r][c]);
+      }
+    }
+  }
+
+  getFormat(): ExcelScript.RangeFormat {
+    return new MockRangeFormat(this.sheet, this.rowStart, this.colStart, this.rowEnd, this.colEnd);
+  }
+
+  /**
+   * このレンジの左上セルからの相対位置(0-based)で単一セルのレンジを返す。
+   * 実際の ExcelScript の Range.getCell() と同じ、範囲外(ワークシート内で
+   * あれば)も許容する仕様(このモックでは境界チェックは省略)。
+   */
+  getCell(row: number, column: number): ExcelScript.Range {
+    const r = this.rowStart + row;
+    const c = this.colStart + column;
+    return new MockRange(this.sheet, r, c, r, c);
+  }
+}
+
+/**
+ * Range.getFormat() の戻り値。フォント・塗りつぶしの設定用オブジェクトを
+ * 束ねるだけで、状態は持たない(実体は MockWorksheet の Map)。
+ */
+class MockRangeFormat implements ExcelScript.RangeFormat {
+  private sheet: MockWorksheet;
+  private rowStart: number;
+  private colStart: number;
+  private rowEnd: number;
+  private colEnd: number;
+
+  constructor(sheet: MockWorksheet, rowStart: number, colStart: number, rowEnd: number, colEnd: number) {
+    this.sheet = sheet;
+    this.rowStart = rowStart;
+    this.colStart = colStart;
+    this.rowEnd = rowEnd;
+    this.colEnd = colEnd;
+  }
+
+  getFont(): ExcelScript.RangeFont {
+    return new MockRangeFont(this.sheet, this.rowStart, this.colStart, this.rowEnd, this.colEnd);
+  }
+
+  getFill(): ExcelScript.RangeFill {
+    return new MockRangeFill(this.sheet, this.rowStart, this.colStart, this.rowEnd, this.colEnd);
+  }
+}
+
+class MockRangeFont implements ExcelScript.RangeFont {
+  private sheet: MockWorksheet;
+  private rowStart: number;
+  private colStart: number;
+  private rowEnd: number;
+  private colEnd: number;
+
+  constructor(sheet: MockWorksheet, rowStart: number, colStart: number, rowEnd: number, colEnd: number) {
+    this.sheet = sheet;
+    this.rowStart = rowStart;
+    this.colStart = colStart;
+    this.rowEnd = rowEnd;
+    this.colEnd = colEnd;
+  }
+
+  /**
+   * 実際の ExcelScript と同様、複数セルにまたがるレンジでは先頭セル
+   * (行0・列0)の値だけを返す(混在していても検知できない、という
+   * 実機の制約をそのまま再現している)。
+   */
+  getColor(): string {
+    return this.sheet._getFontColor(this.rowStart, this.colStart);
+  }
+
+  setColor(color: string): void {
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      for (let c = this.colStart; c <= this.colEnd; c++) {
+        this.sheet._setFontColor(r, c, color);
+      }
+    }
+  }
+
+  getBold(): boolean {
+    return this.sheet._getBold(this.rowStart, this.colStart);
+  }
+
+  setBold(bold: boolean): void {
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      for (let c = this.colStart; c <= this.colEnd; c++) {
+        this.sheet._setBold(r, c, bold);
+      }
+    }
+  }
+}
+
+class MockRangeFill implements ExcelScript.RangeFill {
+  private sheet: MockWorksheet;
+  private rowStart: number;
+  private colStart: number;
+  private rowEnd: number;
+  private colEnd: number;
+
+  constructor(sheet: MockWorksheet, rowStart: number, colStart: number, rowEnd: number, colEnd: number) {
+    this.sheet = sheet;
+    this.rowStart = rowStart;
+    this.colStart = colStart;
+    this.rowEnd = rowEnd;
+    this.colEnd = colEnd;
+  }
+
+  /** 複数セルにまたがるレンジでは先頭セル(行0・列0)の値だけを返す(RangeFont.getColor() と同様)。 */
+  getColor(): string {
+    return this.sheet._getFillColor(this.rowStart, this.colStart);
+  }
+
+  setColor(color: string): void {
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      for (let c = this.colStart; c <= this.colEnd; c++) {
+        this.sheet._setFillColor(r, c, color);
+      }
+    }
+  }
 }
 
 export class MockWorksheet implements ExcelScript.Worksheet {
   private workbook: MockWorkbook;
   private name: string;
+  private visibility: ExcelScript.SheetVisibility = "Visible";
   private values: Map<string, ExcelScript.CellValue> = new Map();
   private formulas: Map<string, string> = new Map();
+  private fontColors: Map<string, string> = new Map();
+  private bold: Map<string, boolean> = new Map();
+  private fillColors: Map<string, string> = new Map();
+  private numberFormats: Map<string, string> = new Map();
   private tables: MockTable[] = [];
 
   constructor(workbook: MockWorkbook, name: string) {
@@ -212,6 +369,14 @@ export class MockWorksheet implements ExcelScript.Worksheet {
 
   setName(name: string): void {
     this.name = name;
+  }
+
+  getVisibility(): ExcelScript.SheetVisibility {
+    return this.visibility;
+  }
+
+  setVisibility(visibility: ExcelScript.SheetVisibility): void {
+    this.visibility = visibility;
   }
 
   getRange(address?: string): ExcelScript.Range {
@@ -262,6 +427,20 @@ export class MockWorksheet implements ExcelScript.Worksheet {
     return this.tables.find(function (t) { return t.getName() === name; });
   }
 
+  addTable(address: string, hasHeaders: boolean): ExcelScript.Table {
+    const parsed = parseAddress(address, this.name);
+    if (parsed.sheetName !== this.name) {
+      throw new Error(
+        "MockWorksheet.addTable(): アドレスのシート名 '" + parsed.sheetName +
+          "' が現在のシート '" + this.name + "' と一致しません。"
+      );
+    }
+    const name = this.workbook._generateTableName();
+    const table = new MockTable(this, name, parsed.rowStart, parsed.colStart, parsed.rowEnd, parsed.colEnd, hasHeaders);
+    this.tables.push(table);
+    return table;
+  }
+
   // --- 以下は MockRange / テストコードから使う内部ヘルパー(ExcelScript API ではない) ---
 
   _getValue(row: number, col: number): ExcelScript.CellValue {
@@ -285,35 +464,148 @@ export class MockWorksheet implements ExcelScript.Worksheet {
   _setFormula(row: number, col: number, formula: string): void {
     this.formulas.set(row + "," + col, formula);
   }
+
+  _getFontColor(row: number, col: number): string {
+    const v = this.fontColors.get(row + "," + col);
+    return v === undefined ? "" : v;
+  }
+
+  _setFontColor(row: number, col: number, color: string): void {
+    this.fontColors.set(row + "," + col, color);
+  }
+
+  _getBold(row: number, col: number): boolean {
+    const v = this.bold.get(row + "," + col);
+    return v === undefined ? false : v;
+  }
+
+  _setBold(row: number, col: number, bold: boolean): void {
+    this.bold.set(row + "," + col, bold);
+  }
+
+  _getFillColor(row: number, col: number): string {
+    const v = this.fillColors.get(row + "," + col);
+    return v === undefined ? "" : v;
+  }
+
+  _setFillColor(row: number, col: number, color: string): void {
+    this.fillColors.set(row + "," + col, color);
+  }
+
+  _getNumberFormat(row: number, col: number): string {
+    const v = this.numberFormats.get(row + "," + col);
+    return v === undefined ? "General" : v;
+  }
+
+  _setNumberFormat(row: number, col: number, format: string): void {
+    this.numberFormats.set(row + "," + col, format);
+  }
 }
 
 /**
- * 最小限の Table モック。現時点では createTable 相当の操作を持たないため
- * インスタンス化する経路はないが、型の置き場所として用意しておく
- * (T003 以降でテーブル操作を実装する際に育てる)。
+ * Table モック。MockWorksheet.addTable() 経由でのみ生成する
+ * (createTable 相当の op 自体は C 群であり T003 のスコープ外だが、
+ * 観察系のテスト用フィクスチャとしてテーブルを用意できる必要があるため
+ * addTable だけ先行実装している)。
  */
 export class MockTable implements ExcelScript.Table {
+  private sheet: MockWorksheet;
   private name: string;
+  private rowStart: number;
+  private colStart: number;
+  private rowEnd: number;
+  private colEnd: number;
+  private hasHeaders: boolean;
 
-  constructor(name: string) {
+  constructor(
+    sheet: MockWorksheet,
+    name: string,
+    rowStart: number,
+    colStart: number,
+    rowEnd: number,
+    colEnd: number,
+    hasHeaders: boolean
+  ) {
+    this.sheet = sheet;
     this.name = name;
+    this.rowStart = rowStart;
+    this.colStart = colStart;
+    this.rowEnd = rowEnd;
+    this.colEnd = colEnd;
+    this.hasHeaders = hasHeaders;
   }
 
   getName(): string {
     return this.name;
   }
+
+  setName(name: string): void {
+    this.name = name;
+  }
+
+  getRange(): ExcelScript.Range {
+    return new MockRange(this.sheet, this.rowStart, this.colStart, this.rowEnd, this.colEnd);
+  }
+
+  getHeaderRowRange(): ExcelScript.Range {
+    if (!this.hasHeaders) {
+      throw new Error("MockTable.getHeaderRowRange(): テーブル '" + this.name + "' はヘッダを持ちません。");
+    }
+    return new MockRange(this.sheet, this.rowStart, this.colStart, this.rowStart, this.colEnd);
+  }
+
+  getRangeBetweenHeaderAndTotal(): ExcelScript.Range {
+    const dataRowStart = this.hasHeaders ? this.rowStart + 1 : this.rowStart;
+    if (dataRowStart > this.rowEnd) {
+      throw new Error("MockTable.getRangeBetweenHeaderAndTotal(): テーブル '" + this.name + "' にデータ行がありません。");
+    }
+    return new MockRange(this.sheet, dataRowStart, this.colStart, this.rowEnd, this.colEnd);
+  }
+}
+
+/** Workbook.getNames() が返す定義名モック。 */
+export class MockNamedItem implements ExcelScript.NamedItem {
+  private name: string;
+  private reference: string;
+  private comment?: string;
+
+  constructor(name: string, reference: string, comment?: string) {
+    this.name = name;
+    this.reference = reference;
+    this.comment = comment;
+  }
+
+  getName(): string {
+    return this.name;
+  }
+
+  getFormula(): string {
+    return this.reference;
+  }
+
+  /** テスト用ヘルパー: コメントを取得する(ExcelScript API ではない)。 */
+  _getComment(): string | undefined {
+    return this.comment;
+  }
 }
 
 export class MockWorkbook implements ExcelScript.Workbook {
   private worksheets: MockWorksheet[] = [];
-  private activeSheetName: string;
+  // アクティブシートはシート名の文字列ではなく配列内インデックスで保持する。
+  // 名前で保持すると MockWorksheet.setName() でシート名を変更した際に
+  // 追従できず、以後 getActiveWorksheet() が例外を投げてしまう
+  // (T002 レビュー [nit] で指摘済み)。インデックス保持ならリネームの影響を
+  // 受けない。
+  private activeSheetIndex: number = 0;
+  private namedItems: MockNamedItem[] = [];
+  private tableNameSeq: number = 1;
 
   constructor(sheetNames?: string[]) {
     const names = sheetNames && sheetNames.length > 0 ? sheetNames : ["Sheet1"];
     for (const name of names) {
       this.worksheets.push(new MockWorksheet(this, name));
     }
-    this.activeSheetName = names[0];
+    this.activeSheetIndex = 0;
   }
 
   getWorksheets(): ExcelScript.Worksheet[] {
@@ -325,9 +617,9 @@ export class MockWorkbook implements ExcelScript.Workbook {
   }
 
   getActiveWorksheet(): ExcelScript.Worksheet {
-    const sheet = this.getWorksheet(this.activeSheetName);
+    const sheet = this.worksheets[this.activeSheetIndex];
     if (!sheet) {
-      throw new Error("MockWorkbook: アクティブシート '" + this.activeSheetName + "' が見つかりません。");
+      throw new Error("MockWorkbook: アクティブシート(index " + this.activeSheetIndex + ")が見つかりません。");
     }
     return sheet;
   }
@@ -342,12 +634,43 @@ export class MockWorkbook implements ExcelScript.Workbook {
     return sheet;
   }
 
+  getNames(): ExcelScript.NamedItem[] {
+    return this.namedItems.slice();
+  }
+
+  addNamedItem(name: string, reference: string, comment?: string): ExcelScript.NamedItem {
+    if (this.namedItems.some(function (n) { return n.getName() === name; })) {
+      throw new Error("MockWorkbook.addNamedItem: 定義名 '" + name + "' は既に存在します。");
+    }
+    const item = new MockNamedItem(name, reference, comment);
+    this.namedItems.push(item);
+    return item;
+  }
+
   /** テスト用ヘルパー: アクティブシートを切り替える(ExcelScript 標準 API にはない)。 */
   setActiveWorksheet(name: string): void {
-    if (!this.getWorksheet(name)) {
+    const index = this.worksheets.findIndex(function (w) { return w.getName() === name; });
+    if (index < 0) {
       throw new Error("MockWorkbook.setActiveWorksheet: シート '" + name + "' が見つかりません。");
     }
-    this.activeSheetName = name;
+    this.activeSheetIndex = index;
+  }
+
+  /** MockWorksheet.addTable() から呼ばれる、ワークブック全体で一意なテーブル名を採番する内部ヘルパー。 */
+  _generateTableName(): string {
+    let name = "Table" + this.tableNameSeq;
+    while (this._isTableNameTaken(name)) {
+      this.tableNameSeq++;
+      name = "Table" + this.tableNameSeq;
+    }
+    this.tableNameSeq++;
+    return name;
+  }
+
+  private _isTableNameTaken(name: string): boolean {
+    return this.worksheets.some(function (w) {
+      return w.getTables().some(function (t) { return t.getName() === name; });
+    });
   }
 
   private _generateSheetName(): string {

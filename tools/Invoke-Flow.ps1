@@ -28,7 +28,9 @@
     RunScriptProdV2 の scriptDrive(通常 Drive と同じ drive ID)。
 
 .PARAMETER ScriptId
-    RunScriptProdV2 の scriptId(ms-officescript://sharepoint_itemlink/<.osts の drive item ID> 形式)。
+    RunScriptProdV2 の scriptId。.osts の drive item ID をそのまま渡す(2026-08-10 確定。
+    `ms-officescript://sharepoint_itemlink/<drive item ID>` 形式は "Script identifier format was
+    invalid." で拒否されることを T001 で確認済み)。
 
 .PARAMETER ParameterJson
     RunScriptProdV2 の parameterJson(ScriptParameters に渡す JSON 文字列)。フロー側は
@@ -42,7 +44,7 @@
 .EXAMPLE
     .\Invoke-Flow.ps1 -Source $ctx.SiteUrl -Drive $ctx.DriveId -File $wb.ItemId `
         -ScriptSource $ctx.SiteUrl -ScriptDrive $ctx.DriveId `
-        -ScriptId "ms-officescript://sharepoint_itemlink/$($script.ItemId)" `
+        -ScriptId $script.ItemId `
         -ParameterJson '{"payload":"{\"greeting\":\"hello\"}"}'
 #>
 [CmdletBinding()]

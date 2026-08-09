@@ -16,7 +16,7 @@ npm test
 
 1. `tsc -p tsconfig.json` でプロジェクト全体(`src/` `tests/` `types/`)を
    型チェックしつつ `dist/` に JS を出力する(型エラーがあればここで失敗する)
-2. `node --test dist/tests` で `dist/tests/**/*.test.js` を実行する
+2. `node --test "dist/tests/**/*.test.js"` で `dist/tests/**/*.test.js` を実行する
 
 型チェックだけ実行したい場合は `npm run build` を単独で実行する。
 

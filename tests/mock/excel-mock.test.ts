@@ -110,3 +110,137 @@ test("getUsedRange: 空シートは undefined、値/数式があれば範囲を�
   const used = sheet.getUsedRange()!;
   assert.equal(used.getAddress(), "Sheet1!B2:D5");
 });
+
+test("getRowIndex / getColumnIndex は 0-based の絶対位置を返す", function () {
+  const workbook = new MockWorkbook(["Sheet1"]);
+  const sheet = workbook.getWorksheet("Sheet1")!;
+  const range = sheet.getRange("C5:E8");
+
+  assert.equal(range.getRowIndex(), 4);
+  assert.equal(range.getColumnIndex(), 2);
+});
+
+test("setActiveWorksheet でアクティブシートを切り替えた後に setName でリネームしても追従する", function () {
+  // T002 レビュー [nit]: activeSheetName を文字列で保持すると setName() に追従できなかった問題の再発防止。
+  // MockWorkbook は現在シートを配列インデックスで保持するため、リネームの影響を受けない。
+  const workbook = new MockWorkbook(["First", "Second"]);
+  workbook.setActiveWorksheet("Second");
+
+  const second = workbook.getWorksheet("Second")!;
+  second.setName("Renamed");
+
+  assert.equal(workbook.getActiveWorksheet().getName(), "Renamed");
+});
+
+test("getVisibility の既定は Visible、setVisibility で変更できる", function () {
+  const workbook = new MockWorkbook(["Sheet1"]);
+  const sheet = workbook.getWorksheet("Sheet1")!;
+
+  assert.equal(sheet.getVisibility(), "Visible");
+  sheet.setVisibility("Hidden");
+  assert.equal(sheet.getVisibility(), "Hidden");
+});
+
+test("getNumberFormats / setNumberFormats の往復と既定値 General", function () {
+  // 実際の ExcelScript では getNumberFormat()(単数形)は先頭セルの値だけを
+  // 返す別メンバであり、複数セル分をまとめて読み書きできるのは
+  // getNumberFormats()/setNumberFormats()(複数形)。本プロジェクトはこの
+  // 複数形の bulk API だけを使うため、モックも複数形のみを実装している。
+  const workbook = new MockWorkbook(["Sheet1"]);
+  const sheet = workbook.getWorksheet("Sheet1")!;
+  const range = sheet.getRange("A1:B1");
+
+  assert.deepEqual(range.getNumberFormats(), [["General", "General"]]);
+
+  range.setNumberFormats([["yyyy-mm-dd", "0.00"]]);
+  assert.deepEqual(range.getNumberFormats(), [["yyyy-mm-dd", "0.00"]]);
+});
+
+test("getFormat().getFont()/.getFill() の setColor/setBold はレンジ全体に一括適用され、getColor()/getBold() で読み取れる", function () {
+  const workbook = new MockWorkbook(["Sheet1"]);
+  const sheet = workbook.getWorksheet("Sheet1")!;
+  const range = sheet.getRange("A1:A2");
+
+  range.getFormat().getFont().setColor("#0070C0");
+  range.getFormat().getFont().setBold(true);
+  range.getFormat().getFill().setColor("#FFFF00");
+
+  // getColor()/getBold() は実際の ExcelScript と同様、複数セルにまたがる
+  // レンジでは先頭セル(行0・列0)の値だけを返す。
+  assert.equal(range.getFormat().getFont().getColor(), "#0070C0");
+  assert.equal(range.getFormat().getFont().getBold(), true);
+  assert.equal(range.getFormat().getFill().getColor(), "#FFFF00");
+
+  // セル単位で読みたい場合は getCell(row, column) で 1x1 レンジを取ってから読む。
+  assert.equal(range.getCell(1, 0).getFormat().getFont().getColor(), "#0070C0");
+
+  // 書式未設定のセルは色空文字・bold false が既定値。
+  const untouched = sheet.getRange("C1");
+  assert.equal(untouched.getFormat().getFont().getColor(), "");
+  assert.equal(untouched.getFormat().getFont().getBold(), false);
+  assert.equal(untouched.getFormat().getFill().getColor(), "");
+});
+
+test("getCell(row, column): レンジの左上セルからの相対位置で単一セルのレンジを取得する", function () {
+  const workbook = new MockWorkbook(["Sheet1"]);
+  const sheet = workbook.getWorksheet("Sheet1")!;
+  const range = sheet.getRange("B2:D4");
+
+  const cell = range.getCell(1, 2); // 相対 (row=1, col=2) → 絶対 B2 起点なので D3
+  assert.equal(cell.getAddress(), "Sheet1!D3");
+  assert.equal(cell.getRowCount(), 1);
+  assert.equal(cell.getColumnCount(), 1);
+});
+
+test("Worksheet.addTable: 範囲・ヘッダを保持し、名前はワークブック全体で一意に自動採番される", function () {
+  const workbook = new MockWorkbook(["Sheet1", "Sheet2"]);
+  const sheet1 = workbook.getWorksheet("Sheet1")!;
+  const sheet2 = workbook.getWorksheet("Sheet2")!;
+
+  sheet1.getRange("A1:B3").setValues([
+    ["名前", "点数"],
+    ["太郎", 90],
+    ["花子", 80],
+  ]);
+  const table1 = sheet1.addTable("A1:B3", true);
+  const table2 = sheet2.addTable("A1:A2", true);
+
+  assert.notEqual(table1.getName(), table2.getName());
+  assert.equal(table1.getRange().getAddress(), "Sheet1!A1:B3");
+  assert.equal(table1.getHeaderRowRange().getAddress(), "Sheet1!A1:B1");
+  assert.equal(table1.getRangeBetweenHeaderAndTotal().getAddress(), "Sheet1!A2:B3");
+  assert.deepEqual(table1.getHeaderRowRange().getValues(), [["名前", "点数"]]);
+
+  assert.equal(sheet1.getTables().length, 1);
+  assert.equal(sheet1.getTable(table1.getName()) !== undefined, true);
+
+  table1.setName("Scores");
+  assert.equal(sheet1.getTable("Scores") !== undefined, true);
+});
+
+test("Table.getHeaderRowRange: ヘッダなしテーブルは例外になる", function () {
+  const workbook = new MockWorkbook(["Sheet1"]);
+  const sheet = workbook.getWorksheet("Sheet1")!;
+  const table = sheet.addTable("A1:B2", false);
+
+  assert.throws(function () {
+    table.getHeaderRowRange();
+  });
+  // ヘッダが無い場合、getRangeBetweenHeaderAndTotal はテーブル全体を返す。
+  assert.equal(table.getRangeBetweenHeaderAndTotal().getAddress(), "Sheet1!A1:B2");
+});
+
+test("Workbook.getNames / addNamedItem", function () {
+  const workbook = new MockWorkbook(["Sheet1"]);
+  assert.deepEqual(workbook.getNames(), []);
+
+  workbook.addNamedItem("TaxRate", "=0.1");
+  const names = workbook.getNames();
+  assert.equal(names.length, 1);
+  assert.equal(names[0].getName(), "TaxRate");
+  assert.equal(names[0].getFormula(), "=0.1");
+
+  assert.throws(function () {
+    workbook.addNamedItem("TaxRate", "=0.2");
+  });
+});
