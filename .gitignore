@@ -1,0 +1,13 @@
+# テナント固有設定(公開禁止)
+/office-script-kit.settings.json
+
+# 実験・作業用
+/tmp
+
+# 認証トークンキャッシュ
+graph-token-cache.json
+*.token-cache.json
+
+# Node
+node_modules/
+dist/

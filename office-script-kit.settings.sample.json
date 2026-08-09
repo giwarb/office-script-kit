@@ -1,0 +1,9 @@
+{
+    "ClientId": "<Entra アプリの クライアント ID (GUID)>",
+    "TenantId": "<テナント ID (GUID)>",
+    "SiteHost": "<contoso>.sharepoint.com",
+    "RedirectUri": "https://login.microsoftonline.com/common/oauth2/nativeclient",
+    "TestSitePath": "/sites/<TestSite>",
+    "TestDocumentsLibraryUrl": "/sites/<TestSite>/Shared%20Documents",
+    "TestFlowEndpoint": "<Power Automate HTTP トリガーの呼び出し URL (sig 含む)>"
+}
