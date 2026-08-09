@@ -143,8 +143,16 @@ A1 形式のアドレス解決(`sheet.getRange(address)`)は以下をサポー�
   `fillFormulaColumn` / `appendRows` / `clearRange`、および F群(メタ)
   3命令 — `assert` / `comment` / `addCellComment`。dryRun・MERGED_CELL・
   シート名自動クオート・数式エコーバックの横断的な原則もここで実装
-- 未実装(以降のタスク): C群(構造系)/ D群(整形系)/ E群(集計・応用系)、
-  `getLayoutMap` / `captureRangeImage`
+- T005: C群(構造系)7命令 — `addSheet` / `renameSheet` / `deleteSheet` /
+  `createTable` / `insertRows` / `insertColumns` / `deleteRows` /
+  `deleteColumns`、D群(整形系)5命令 — `applyFormat` / `autofitColumns` /
+  `setColumnWidth` / `freezePanes` / `conditionalFormat`、A群の残り2命令 —
+  `getLayoutMap` / `captureRangeImage`。破壊的操作(`deleteSheet` /
+  `deleteRows` / `deleteColumns`)の confirm 必須、C・D群書き込みの dryRun
+  対応も横断的に実装。これで v0.1 の命令カタログは E群(集計・応用)を
+  残すのみになった
+- 未実装(以降のタスク): E群(集計・応用系) — `sortRange` / `sortTable` /
+  `filterTable` / `clearFilters` / `addChart`
 
 ## テストの追加方法
 

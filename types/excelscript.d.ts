@@ -32,6 +32,106 @@ declare namespace ExcelScript {
   /** Worksheet.addComment() 等が受け取るコメント本文の種別。本プロジェクトは "plain" のみ使う。 */
   type CommentContentType = "plain" | "mention";
 
+  /**
+   * Range.insert() が受け取る、挿入時に既存セルをどちらへシフトするか
+   * (公式リファレンス excelscript.insertshiftdirection.yml。メンバは
+   * down/right の2つのみ実在)。
+   */
+  type InsertShiftDirection = "down" | "right";
+
+  /**
+   * Range.delete() が受け取る、削除時に周囲のセルをどちらへシフトするか
+   * (公式リファレンス excelscript.deleteshiftdirection.yml。メンバは
+   * left/up の2つのみ実在)。
+   */
+  type DeleteShiftDirection = "left" | "up";
+
+  /** RangeFormat の水平方向の配置(公式リファレンス excelscript.horizontalalignment.yml、全メンバ実在)。 */
+  type HorizontalAlignment =
+    | "general"
+    | "left"
+    | "center"
+    | "right"
+    | "fill"
+    | "justify"
+    | "centerAcrossSelection"
+    | "distributed";
+
+  /** RangeFormat の垂直方向の配置(公式リファレンス excelscript.verticalalignment.yml、全メンバ実在)。 */
+  type VerticalAlignment = "top" | "center" | "bottom" | "justify" | "distributed";
+
+  /**
+   * RangeFormat.getRangeBorder() が受け取る罫線位置の指定
+   * (公式リファレンス excelscript.borderindex.yml、全メンバ実在)。本プロジェクトが
+   * applyFormat の borders プリセットで使うのは edge4方向 + inside2方向のみ
+   * (diagonalDown/diagonalUp は未使用)。
+   */
+  type BorderIndex =
+    | "edgeTop"
+    | "edgeBottom"
+    | "edgeLeft"
+    | "edgeRight"
+    | "insideHorizontal"
+    | "insideVertical"
+    | "diagonalDown"
+    | "diagonalUp";
+
+  /**
+   * RangeBorder の線種(公式リファレンス excelscript.borderlinestyle.yml、
+   * 全メンバ実在)。本プロジェクトが使うのは "continuous"(罫線を引く)と
+   * "none"(罫線を消す)のみ。
+   */
+  type BorderLineStyle =
+    | "continuous"
+    | "dash"
+    | "dashDot"
+    | "dashDotDot"
+    | "dot"
+    | "double"
+    | "none"
+    | "slantDashDot";
+
+  /**
+   * 条件付き書式の種別(公式リファレンス excelscript.conditionalformattype.yml、
+   * 全メンバ実在)。docs/SPEC.md の conditionalFormat が対応するプリセットは
+   * "colorScale"/"dataBar"/"cellValue" の3つのみ(他は未使用)。
+   */
+  type ConditionalFormatType =
+    | "cellValue"
+    | "colorScale"
+    | "containsText"
+    | "custom"
+    | "dataBar"
+    | "iconSet"
+    | "presetCriteria"
+    | "topBottom";
+
+  /**
+   * CellValueConditionalFormat のルールで使う比較演算子
+   * (公式リファレンス excelscript.conditionalcellvalueoperator.yml)。
+   * "invalid" はエラー状態を表すメンバであり、書き込み用途では使わないため
+   * 宣言から除外している。
+   */
+  type ConditionalCellValueOperator =
+    | "between"
+    | "equalTo"
+    | "greaterThan"
+    | "greaterThanOrEqual"
+    | "lessThan"
+    | "lessThanOrEqual"
+    | "notBetween"
+    | "notEqualTo";
+
+  /**
+   * CellValueConditionalFormat.setRule() に渡すルール
+   * (公式リファレンス excelscript.conditionalcellvaluerule.yml 実在)。
+   */
+  interface ConditionalCellValueRule {
+    formula1: string;
+    formula2?: string;
+    operator: ConditionalCellValueOperator;
+  }
+
   interface Workbook {
     /** ブック内の全ワークシートを取得する。 */
     getWorksheets(): Worksheet[];
@@ -39,7 +139,7 @@ declare namespace ExcelScript {
     getWorksheet(name: string): Worksheet | undefined;
     /** アクティブなワークシートを取得する。 */
     getActiveWorksheet(): Worksheet;
-    /** 新しいワークシートを追加する。名前省略時は自動採番。 */
+    /** 新しいワークシートを追加する(末尾に追加される)。名前省略時は自動採番。 */
     addWorksheet(name?: string): Worksheet;
     /** ブックに定義されている名前(定義名)一覧を取得する。 */
     getNames(): NamedItem[];
@@ -85,6 +185,37 @@ declare namespace ExcelScript {
      * "plain"。
      */
     addComment(cellAddress: Range | string, content: string, contentType?: CommentContentType): Comment;
+    /**
+     * ワークシートをブックから削除する(公式リファレンス
+     * excelscript.worksheet.yml の delete 参照。VeryHidden シートは削除前に
+     * 可視性を変更する必要があるが、本プロジェクトでは扱わない)。
+     */
+    delete(): void;
+    /** ブック内でのワークシートの位置(0-based)を取得する。 */
+    getPosition(): number;
+    /** ワークシートをブック内の指定位置(0-based)に移動する。 */
+    setPosition(position: number): void;
+    /** 開始行・開始列インデックス(0-based)と行数・列数を指定してレンジを取得する。 */
+    getRangeByIndexes(startRow: number, startColumn: number, rowCount: number, columnCount: number): Range;
+    /** ウィンドウ枠の固定(フリーズペイン)を操作するオブジェクトを取得する。 */
+    getFreezePanes(): WorksheetFreezePanes;
+  }
+
+  /**
+   * ウィンドウ枠の固定(フリーズペイン)を操作するオブジェクト
+   * (公式リファレンス excelscript.worksheetfreezepanes.yml 実在)。
+   */
+  interface WorksheetFreezePanes {
+    /** 先頭 count 行を固定する。0 は固定解除。 */
+    freezeRows(count?: number): void;
+    /** 先頭 count 列を固定する。0 は固定解除。 */
+    freezeColumns(count?: number): void;
+    /** frozenRange の左上を基準に行・列を同時に固定する。 */
+    freezeAt(frozenRange: Range | string): void;
+    /** 現在固定されている範囲を取得する。固定なしなら undefined。 */
+    getLocation(): Range | undefined;
+    /** 固定をすべて解除する。 */
+    unfreeze(): void;
   }
 
   interface Range {
@@ -145,6 +276,38 @@ declare namespace ExcelScript {
     getMergedAreas(): RangeAreas | undefined;
     /** レンジのセルを1つの結合セルにする。across: true で行ごとに個別結合。 */
     merge(across?: boolean): void;
+    /**
+     * このレンジの位置にセルを挿入し、既存セルを shift 方向にずらす。
+     * 戻り値は挿入されて空になった新しいレンジ(公式リファレンス
+     * excelscript.range.yml の insert 参照)。
+     */
+    insert(shift: InsertShiftDirection): Range;
+    /** このレンジのセルを削除し、周囲のセルを shift 方向にずらす。 */
+    delete(shift: DeleteShiftDirection): void;
+    /**
+     * レンジ内の全行が非表示かどうか(実際の ExcelScript は「一部だけ非表示」の
+     * 場合 null を返すが、本プロジェクトの型は簡略化して boolean のみ扱う。
+     * 詳細は tests/mock/excel-mock.ts のコメント参照)。
+     */
+    getRowHidden(): boolean;
+    /** レンジ内の全行の非表示状態を設定する。 */
+    setRowHidden(hidden: boolean): void;
+    /** レンジ内の全列が非表示かどうか(getRowHidden と同様の簡略化)。 */
+    getColumnHidden(): boolean;
+    /** レンジ内の全列の非表示状態を設定する。 */
+    setColumnHidden(hidden: boolean): void;
+    /** レンジ内の指定行(0-based、このレンジ内での相対位置)を取得する。 */
+    getRow(row: number): Range;
+    /** このレンジが含む行を、シート全体の行として拡張したレンジを取得する。 */
+    getEntireRow(): Range;
+    /** このレンジが含む列を、シート全体の列として拡張したレンジを取得する。 */
+    getEntireColumn(): Range;
+    /** レンジを Base64 エンコードされた PNG 画像としてレンダリングする。 */
+    getImage(): string;
+    /** このレンジに条件付き書式を追加する。 */
+    addConditionalFormat(type: ConditionalFormatType): ConditionalFormat;
+    /** このレンジに重なる条件付き書式の一覧を取得する。 */
+    getConditionalFormats(): ConditionalFormat[];
   }
 
   /**
@@ -166,6 +329,112 @@ declare namespace ExcelScript {
     getFont(): RangeFont;
     /** 塗りつぶし書式を操作するオブジェクトを取得する。 */
     getFill(): RangeFill;
+    /**
+     * レンジ内の全列の幅を取得する(列幅が均一でない場合、実際の
+     * ExcelScript は null を返すが、本プロジェクトの型は簡略化して number
+     * のみ扱う)。
+     */
+    getColumnWidth(): number;
+    /** レンジが含む列全ての幅を設定する。 */
+    setColumnWidth(columnWidth: number): void;
+    /** レンジが含む列の幅を、内容に合わせて自動調整する。 */
+    autofitColumns(): void;
+    /** 水平方向の配置を取得する。 */
+    getHorizontalAlignment(): HorizontalAlignment;
+    /** 水平方向の配置を設定する。 */
+    setHorizontalAlignment(horizontalAlignment: HorizontalAlignment): void;
+    /** 垂直方向の配置を取得する。 */
+    getVerticalAlignment(): VerticalAlignment;
+    /** 垂直方向の配置を設定する。 */
+    setVerticalAlignment(verticalAlignment: VerticalAlignment): void;
+    /** 折り返して全体を表示するかどうかを取得する。 */
+    getWrapText(): boolean;
+    /** 折り返して全体を表示するかどうかを設定する。 */
+    setWrapText(wrapText: boolean): void;
+    /** 指定位置(上下左右・内側)の罫線オブジェクトを取得する。 */
+    getRangeBorder(index: BorderIndex): RangeBorder;
+    /**
+     * テキストの回転角度(-90〜90、または縦書きの180)を取得する。均一でない
+     * 場合、実際の ExcelScript は null を返すが、本プロジェクトの型は
+     * 簡略化して number のみ扱う。
+     */
+    getTextOrientation(): number;
+    /** テキストの回転角度を設定する(getLayoutMap のテスト用フィクスチャ作成に使う)。 */
+    setTextOrientation(textOrientation: number): void;
+  }
+
+  /**
+   * 罫線オブジェクト(公式リファレンス excelscript.rangeborder.yml 実在)。
+   * 本プロジェクトでは applyFormat の borders プリセットで getStyle/setStyle
+   * のみ使う(getColor/setColor は getLayoutMap での罫線有無判定には不要だが、
+   * 実在確認のため型として宣言しておく)。
+   */
+  interface RangeBorder {
+    /** 罫線の色を "#RRGGBB" 形式で取得する。 */
+    getColor(): string;
+    /** 罫線の色を "#RRGGBB" 形式で設定する。 */
+    setColor(color: string): void;
+    /** 罫線の線種を取得する。 */
+    getStyle(): BorderLineStyle;
+    /** 罫線の線種を設定する。 */
+    setStyle(style: BorderLineStyle): void;
+  }
+
+  /**
+   * 条件付き書式オブジェクト(公式リファレンス excelscript.conditionalformat.yml
+   * 実在)。本プロジェクトが使うのはプリセット3種に対応する
+   * getCellValue/getColorScale/getDataBar のみ。
+   */
+  interface ConditionalFormat {
+    /** このオブジェクトが cellValue 型の場合、その詳細設定オブジェクトを返す。 */
+    getCellValue(): CellValueConditionalFormat | undefined;
+    /** このオブジェクトが colorScale 型の場合、その詳細設定オブジェクトを返す。 */
+    getColorScale(): ColorScaleConditionalFormat | undefined;
+    /** このオブジェクトが dataBar 型の場合、その詳細設定オブジェクトを返す。 */
+    getDataBar(): DataBarConditionalFormat | undefined;
+    /** この条件付き書式の種別を取得する。 */
+    getType(): ConditionalFormatType;
+  }
+
+  /** cellValue 条件付き書式の詳細設定(公式リファレンス excelscript.cellvalueconditionalformat.yml 実在)。 */
+  interface CellValueConditionalFormat {
+    /** 条件を満たしたセルに適用する書式を取得する。 */
+    getFormat(): ConditionalRangeFormat;
+    /** 現在のルールを取得する。 */
+    getRule(): ConditionalCellValueRule;
+    /** ルール(演算子・比較値)を設定する。 */
+    setRule(rule: ConditionalCellValueRule): void;
+  }
+
+  /**
+   * colorScale 条件付き書式の詳細設定(公式リファレンス
+   * excelscript.colorscaleconditionalformat.yml 実在)。本プロジェクトは
+   * Excel既定のグラデーションをそのまま使う最小実装のため、メンバは
+   * 呼び出さない(プリセットのフル再現はしない、という SPEC の方針どおり)。
+   */
+  interface ColorScaleConditionalFormat {}
+
+  /**
+   * dataBar 条件付き書式の詳細設定(公式リファレンス
+   * excelscript.databarconditionalformat.yml 実在)。ColorScale と同様、
+   * Excel既定のデータバーをそのまま使う最小実装のため、メンバは呼び出さない。
+   */
+  interface DataBarConditionalFormat {}
+
+  /** 条件付き書式が条件成立時に適用する書式オブジェクト(公式リファレンス excelscript.conditionalrangeformat.yml)。 */
+  interface ConditionalRangeFormat {
+    /** 塗りつぶし書式を操作するオブジェクトを取得する。 */
+    getFill(): ConditionalRangeFill;
+  }
+
+  /** 条件付き書式用の塗りつぶし(公式リファレンス excelscript.conditionalrangefill.yml)。 */
+  interface ConditionalRangeFill {
+    /** 塗りつぶし色を取得する。 */
+    getColor(): string;
+    /** 塗りつぶし色を設定する。 */
+    setColor(color: string): void;
+    /** 塗りつぶしをクリアする。 */
+    clear(): void;
   }
 
   interface RangeFont {
@@ -182,6 +451,14 @@ declare namespace ExcelScript {
     getBold(): boolean;
     /** 太字を設定する。レンジ全体に一括適用される。 */
     setBold(bold: boolean): void;
+    /** イタリックかどうかを取得する。複数セルにまたがる場合は先頭セルの値を返す。 */
+    getItalic(): boolean;
+    /** イタリックを設定する。レンジ全体に一括適用される。 */
+    setItalic(italic: boolean): void;
+    /** フォントサイズ(ポイント)を取得する。複数セルにまたがる場合は先頭セルの値を返す。 */
+    getSize(): number;
+    /** フォントサイズ(ポイント)を設定する。レンジ全体に一括適用される。 */
+    setSize(size: number): void;
   }
 
   interface RangeFill {
@@ -192,6 +469,8 @@ declare namespace ExcelScript {
     getColor(): string;
     /** 塗りつぶし色を "#RRGGBB" 形式で設定する。レンジ全体に一括適用される。 */
     setColor(color: string): void;
+    /** 塗りつぶしをクリアする(塗りなしに戻す)。 */
+    clear(): void;
   }
 
   interface Table {

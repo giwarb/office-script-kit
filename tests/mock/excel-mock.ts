@@ -35,6 +35,175 @@ interface MergedArea {
   colEnd: number;
 }
 
+/** MockWorksheet が保持するフリーズペイン状態(行・列とも 0 は固定なし)。 */
+interface FreezePanesState {
+  rows: number;
+  columns: number;
+}
+
+/** 列幅・行の既定値。実際の Excel の既定列幅(約 8.43 文字 = 64px 相当)を単純化した定数。 */
+var DEFAULT_COLUMN_WIDTH = 64;
+
+// 実際の Excel のシート最大行数・列数(XFD列 = 16384列、1048576行)。
+// getEntireRow()/getEntireColumn() で「シート全体の行/列」を表現する際の
+// 上限値としてのみ使う(この行数・列数分のセルを実際に確保するわけではなく、
+// 疎な Map 上の座標として扱うだけなので、この定数を使っても巨大な配列は
+// 生成されない)。
+var MAX_MOCK_ROWS = 1048576;
+var MAX_MOCK_COLUMNS = 16384;
+
+/**
+ * insert/delete 系の行・列シフトで、Map<"row,col"[,rest], V> 形式のキーを
+ * 持つ内部ストレージを一括で書き換えるための共通ヘルパー。
+ * mapKeyTransform(row, col) が { keep:false } を返したエントリは削除し、
+ * { keep:true, newRow?, newCol? } を返したエントリは新しい座標に移動する
+ * (未指定の座標は元の値のまま)。3要素以上のキー("row,col,index" 等)は
+ * 先頭2要素だけを座標として解釈し、残りはそのまま引き継ぐ。
+ */
+function shiftKeyedMap(
+  map: Map<string, unknown>,
+  mapKeyTransform: (row: number, col: number) => { keep: boolean; newRow?: number; newCol?: number }
+): void {
+  const moves: Array<{ oldKey: string; newKey: string | null; value: unknown }> = [];
+  map.forEach(function (value, key) {
+    const parts = key.split(",");
+    const row = Number(parts[0]);
+    const col = Number(parts[1]);
+    const rest = parts.length > 2 ? "," + parts.slice(2).join(",") : "";
+    const result = mapKeyTransform(row, col);
+    if (!result.keep) {
+      moves.push({ oldKey: key, newKey: null, value: value });
+      return;
+    }
+    if (result.newRow === undefined && result.newCol === undefined) {
+      return; // 座標変更なし。何もしない。
+    }
+    const newRow = result.newRow === undefined ? row : result.newRow;
+    const newCol = result.newCol === undefined ? col : result.newCol;
+    moves.push({ oldKey: key, newKey: newRow + "," + newCol + rest, value: value });
+  });
+  for (const m of moves) {
+    map.delete(m.oldKey);
+  }
+  for (const m of moves) {
+    if (m.newKey !== null) {
+      map.set(m.newKey, m.value);
+    }
+  }
+}
+
+/**
+ * 矩形領域(MergedArea 形状)を insert(行方向)に合わせてシフトする共通
+ * ヘルパー。結合セル領域(mergedAreas)と条件付き書式の対象領域
+ * (conditionalFormats[].area)の両方で使う(レビュー Round 1 [must 1] 対応:
+ * 以前は conditionalFormats がシフト対象から漏れていた)。
+ */
+function shiftAreaForInsertRows(a: MergedArea, colStart: number, colEnd: number, rowIndex: number, count: number): MergedArea {
+  if (a.colEnd < colStart || a.colStart > colEnd) {
+    return a; // 列範囲が重ならないので無関係
+  }
+  if (a.rowStart >= rowIndex) {
+    return { rowStart: a.rowStart + count, rowEnd: a.rowEnd + count, colStart: a.colStart, colEnd: a.colEnd };
+  }
+  if (a.rowEnd >= rowIndex) {
+    // 挿入位置が領域の途中に来るケース(挿入位置より下側だけ延びる、簡易な扱い)。
+    return { rowStart: a.rowStart, rowEnd: a.rowEnd + count, colStart: a.colStart, colEnd: a.colEnd };
+  }
+  return a;
+}
+
+/** shiftAreaForInsertRows の列版(insertColumns 用)。 */
+function shiftAreaForInsertColumns(a: MergedArea, rowStart: number, rowEnd: number, colIndex: number, count: number): MergedArea {
+  if (a.rowEnd < rowStart || a.rowStart > rowEnd) {
+    return a;
+  }
+  if (a.colStart >= colIndex) {
+    return { rowStart: a.rowStart, rowEnd: a.rowEnd, colStart: a.colStart + count, colEnd: a.colEnd + count };
+  }
+  if (a.colEnd >= colIndex) {
+    return { rowStart: a.rowStart, rowEnd: a.rowEnd, colStart: a.colStart, colEnd: a.colEnd + count };
+  }
+  return a;
+}
+
+/**
+ * 矩形領域を delete(行方向)に合わせてシフト・縮小する共通ヘルパー。
+ * レビュー Round 1 [must 2] 対応: 削除範囲が領域の内部だけを削るケース
+ * (部分オーバーラップ)でも、領域の寸法を正しく縮める。戻り値 null は
+ * 「領域が削除範囲に完全に含まれ、消滅した」ことを示す。
+ *
+ * 部分オーバーラップの縮小式(delete 範囲 [rowIndex, deleteEnd]、count 行削除):
+ *   newRowStart = rowStart < rowIndex ? rowStart : rowIndex
+ *   newRowEnd   = rowEnd <= deleteEnd ? rowIndex - 1 : rowEnd - count
+ * (削除範囲の前後どちらか片方だけが重なるケース、両側とも重ならず領域が
+ * 削除範囲を完全に包含するケースのいずれでも、この2式で正しい結果になる。
+ * 削除で失われる中間部分を取り除いた上で、削除範囲より後ろに残る部分だけ
+ * count 行分シフトする、という考え方に基づく)。
+ */
+function shiftAreaForDeleteRows(
+  a: MergedArea,
+  colStart: number,
+  colEnd: number,
+  rowIndex: number,
+  deleteEnd: number,
+  count: number
+): MergedArea | null {
+  if (a.colEnd < colStart || a.colStart > colEnd) {
+    return a; // 列範囲が重ならないので無関係
+  }
+  if (a.rowStart >= rowIndex && a.rowEnd <= deleteEnd) {
+    return null; // 削除範囲に完全に含まれる → 消滅
+  }
+  if (a.rowEnd < rowIndex) {
+    return a; // 削除範囲より完全に前 → 無関係
+  }
+  if (a.rowStart > deleteEnd) {
+    return { rowStart: a.rowStart - count, rowEnd: a.rowEnd - count, colStart: a.colStart, colEnd: a.colEnd }; // 完全に後ろ → シフトのみ
+  }
+  // 部分オーバーラップ: 重なった分だけ縮める
+  const newRowStart = a.rowStart < rowIndex ? a.rowStart : rowIndex;
+  const newRowEnd = a.rowEnd <= deleteEnd ? rowIndex - 1 : a.rowEnd - count;
+  return { rowStart: newRowStart, rowEnd: newRowEnd, colStart: a.colStart, colEnd: a.colEnd };
+}
+
+/** shiftAreaForDeleteRows の列版(deleteColumns 用)。 */
+function shiftAreaForDeleteColumns(
+  a: MergedArea,
+  rowStart: number,
+  rowEnd: number,
+  colIndex: number,
+  deleteEnd: number,
+  count: number
+): MergedArea | null {
+  if (a.rowEnd < rowStart || a.rowStart > rowEnd) {
+    return a;
+  }
+  if (a.colStart >= colIndex && a.colEnd <= deleteEnd) {
+    return null;
+  }
+  if (a.colEnd < colIndex) {
+    return a;
+  }
+  if (a.colStart > deleteEnd) {
+    return { rowStart: a.rowStart, rowEnd: a.rowEnd, colStart: a.colStart - count, colEnd: a.colEnd - count };
+  }
+  const newColStart = a.colStart < colIndex ? a.colStart : colIndex;
+  const newColEnd = a.colEnd <= deleteEnd ? colIndex - 1 : a.colEnd - count;
+  return { rowStart: a.rowStart, rowEnd: a.rowEnd, colStart: newColStart, colEnd: newColEnd };
+}
+
+/** clear(formats/all) で罫線を一括削除する際に走査する BorderIndex 全種。 */
+var BORDER_INDEXES: ExcelScript.BorderIndex[] = [
+  "edgeTop",
+  "edgeBottom",
+  "edgeLeft",
+  "edgeRight",
+  "insideHorizontal",
+  "insideVertical",
+  "diagonalDown",
+  "diagonalUp",
+];
+
 /** 列文字("A", "Z", "AA" 等)を 0-based の列インデックスに変換する。 */
 function columnLettersToIndex(letters: string): number {
   let result = 0;
@@ -306,7 +475,117 @@ export class MockRange implements ExcelScript.Range {
       this.sheet._addMergedArea(this.rowStart, this.colStart, this.rowEnd, this.colEnd);
     }
   }
+
+  /**
+   * このレンジの位置にセルを挿入し、既存セルを shift 方向にずらす。
+   * insertRows/insertColumns は、このレンジを getEntireRow()/
+   * getEntireColumn() で拡張してから呼び出す想定(そうすることで
+   * colStart/colEnd または rowStart/rowEnd がシート全体になり、
+   * 「行全体/列全体の挿入」を表現できる)。
+   */
+  insert(shift: ExcelScript.InsertShiftDirection): ExcelScript.Range {
+    if (shift === "down") {
+      this.sheet._insertRows(this.rowStart, this.getRowCount(), this.colStart, this.colEnd);
+    } else {
+      this.sheet._insertColumns(this.colStart, this.getColumnCount(), this.rowStart, this.rowEnd);
+    }
+    return new MockRange(this.sheet, this.rowStart, this.colStart, this.rowEnd, this.colEnd);
+  }
+
+  /** このレンジのセルを削除し、周囲のセルを shift 方向にずらす(insert と対になる実装)。 */
+  delete(shift: ExcelScript.DeleteShiftDirection): void {
+    if (shift === "up") {
+      this.sheet._deleteRows(this.rowStart, this.getRowCount(), this.colStart, this.colEnd);
+    } else {
+      this.sheet._deleteColumns(this.colStart, this.getColumnCount(), this.rowStart, this.rowEnd);
+    }
+  }
+
+  /**
+   * レンジ内の全行が非表示かどうか。実際の ExcelScript は一部だけ非表示の
+   * 場合 null を返すが、このモックの型は簡略化し「全行が非表示なら true、
+   * それ以外(全て表示・一部のみ非表示のいずれも)は false」とする。
+   */
+  getRowHidden(): boolean {
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      if (!this.sheet._isRowHidden(r)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  setRowHidden(hidden: boolean): void {
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      this.sheet._setRowHidden(r, hidden);
+    }
+  }
+
+  /** レンジ内の全列が非表示かどうか(getRowHidden と同様の簡略化)。 */
+  getColumnHidden(): boolean {
+    for (let c = this.colStart; c <= this.colEnd; c++) {
+      if (!this.sheet._isColumnHidden(c)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  setColumnHidden(hidden: boolean): void {
+    for (let c = this.colStart; c <= this.colEnd; c++) {
+      this.sheet._setColumnHidden(c, hidden);
+    }
+  }
+
+  /** レンジ内の指定行(0-based、このレンジ内での相対位置)を取得する。 */
+  getRow(row: number): ExcelScript.Range {
+    const r = this.rowStart + row;
+    return new MockRange(this.sheet, r, this.colStart, r, this.colEnd);
+  }
+
+  /**
+   * このレンジが含む行を、シート全体の行として拡張したレンジを取得する
+   * (行の範囲(rowStart/rowEnd)は維持し、列を 0〜MAX_MOCK_COLUMNS-1 に
+   * 拡張する。実際の ExcelScript の仕様どおり)。
+   */
+  getEntireRow(): ExcelScript.Range {
+    return new MockRange(this.sheet, this.rowStart, 0, this.rowEnd, MAX_MOCK_COLUMNS - 1);
+  }
+
+  /**
+   * このレンジが含む列を、シート全体の列として拡張したレンジを取得する
+   * (列の範囲(colStart/colEnd)は維持し、行を 0〜MAX_MOCK_ROWS-1 に拡張する)。
+   */
+  getEntireColumn(): ExcelScript.Range {
+    return new MockRange(this.sheet, 0, this.colStart, MAX_MOCK_ROWS - 1, this.colEnd);
+  }
+
+  /**
+   * レンジを PNG 画像としてレンダリングする。実際の Excel 描画エンジンは
+   * 持たないため、固定文字列を返す(brief.md 指示どおり。実機検証は
+   * クラウド側の統合テストに委ねる)。
+   */
+  getImage(): string {
+    return MOCK_RANGE_IMAGE_BASE64;
+  }
+
+  /** このレンジに条件付き書式を追加する。 */
+  addConditionalFormat(type: ExcelScript.ConditionalFormatType): ExcelScript.ConditionalFormat {
+    return this.sheet._addConditionalFormat(this.rowStart, this.colStart, this.rowEnd, this.colEnd, type);
+  }
+
+  /** このレンジに重なる条件付き書式の一覧を取得する(テスト用の検証手段としても使う)。 */
+  getConditionalFormats(): ExcelScript.ConditionalFormat[] {
+    return this.sheet._getConditionalFormatsOverlapping(this.rowStart, this.colStart, this.rowEnd, this.colEnd);
+  }
 }
+
+/**
+ * Range.getImage() が返す固定のプレースホルダ文字列。実際の PNG データでは
+ * ないが、「base64文字列が返ってくる」という契約だけをローカルで検証する
+ * 目的には十分(brief.md「ローカルではモックが固定文字列を返す形でよい」)。
+ */
+var MOCK_RANGE_IMAGE_BASE64 = "MOCK_PNG_BASE64_PLACEHOLDER";
 
 /**
  * Range.getMergedAreas() の戻り値。本プロジェクトで使うメンバ(getAreas/
@@ -360,6 +639,246 @@ class MockRangeFormat implements ExcelScript.RangeFormat {
   getFill(): ExcelScript.RangeFill {
     return new MockRangeFill(this.sheet, this.rowStart, this.colStart, this.rowEnd, this.colEnd);
   }
+
+  /**
+   * レンジ内の全列の幅を取得する。実際の ExcelScript は列幅が均一でない
+   * 場合 null を返すが、このモックの型は簡略化して number のみ扱うため、
+   * 先頭列の幅を返す(不均一な場合の厳密な再現はしない)。
+   */
+  getColumnWidth(): number {
+    return this.sheet._getColumnWidth(this.colStart);
+  }
+
+  setColumnWidth(columnWidth: number): void {
+    for (let c = this.colStart; c <= this.colEnd; c++) {
+      this.sheet._setColumnWidth(c, columnWidth);
+    }
+  }
+
+  /** 列の内容に合わせて列幅を自動調整する(簡易シミュレーション。tests/mock/excel-mock.ts の _autofitColumn 参照)。 */
+  autofitColumns(): void {
+    for (let c = this.colStart; c <= this.colEnd; c++) {
+      this.sheet._autofitColumn(c, this.rowStart, this.rowEnd);
+    }
+  }
+
+  getHorizontalAlignment(): ExcelScript.HorizontalAlignment {
+    return this.sheet._getHorizontalAlignment(this.rowStart, this.colStart);
+  }
+
+  setHorizontalAlignment(horizontalAlignment: ExcelScript.HorizontalAlignment): void {
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      for (let c = this.colStart; c <= this.colEnd; c++) {
+        this.sheet._setHorizontalAlignment(r, c, horizontalAlignment);
+      }
+    }
+  }
+
+  getVerticalAlignment(): ExcelScript.VerticalAlignment {
+    return this.sheet._getVerticalAlignment(this.rowStart, this.colStart);
+  }
+
+  setVerticalAlignment(verticalAlignment: ExcelScript.VerticalAlignment): void {
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      for (let c = this.colStart; c <= this.colEnd; c++) {
+        this.sheet._setVerticalAlignment(r, c, verticalAlignment);
+      }
+    }
+  }
+
+  getWrapText(): boolean {
+    return this.sheet._getWrapText(this.rowStart, this.colStart);
+  }
+
+  setWrapText(wrapText: boolean): void {
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      for (let c = this.colStart; c <= this.colEnd; c++) {
+        this.sheet._setWrapText(r, c, wrapText);
+      }
+    }
+  }
+
+  getRangeBorder(index: ExcelScript.BorderIndex): ExcelScript.RangeBorder {
+    return new MockRangeBorder(this.sheet, this.rowStart, this.colStart, this.rowEnd, this.colEnd, index);
+  }
+
+  getTextOrientation(): number {
+    return this.sheet._getTextOrientation(this.rowStart, this.colStart);
+  }
+
+  setTextOrientation(textOrientation: number): void {
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      for (let c = this.colStart; c <= this.colEnd; c++) {
+        this.sheet._setTextOrientation(r, c, textOrientation);
+      }
+    }
+  }
+}
+
+/**
+ * RangeFormat.getRangeBorder() の戻り値。指定した1つの罫線位置(index)に
+ * 対する style/color の getter/setter だけを実装する(本プロジェクトが
+ * applyFormat の borders プリセットで使うのは setStyle のみ)。
+ */
+class MockRangeBorder implements ExcelScript.RangeBorder {
+  private sheet: MockWorksheet;
+  private rowStart: number;
+  private colStart: number;
+  private rowEnd: number;
+  private colEnd: number;
+  private index: ExcelScript.BorderIndex;
+
+  constructor(sheet: MockWorksheet, rowStart: number, colStart: number, rowEnd: number, colEnd: number, index: ExcelScript.BorderIndex) {
+    this.sheet = sheet;
+    this.rowStart = rowStart;
+    this.colStart = colStart;
+    this.rowEnd = rowEnd;
+    this.colEnd = colEnd;
+    this.index = index;
+  }
+
+  getColor(): string {
+    return this.sheet._getBorderColor(this.rowStart, this.colStart, this.index);
+  }
+
+  setColor(color: string): void {
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      for (let c = this.colStart; c <= this.colEnd; c++) {
+        this.sheet._setBorderColor(r, c, this.index, color);
+      }
+    }
+  }
+
+  getStyle(): ExcelScript.BorderLineStyle {
+    return this.sheet._getBorderStyle(this.rowStart, this.colStart, this.index);
+  }
+
+  setStyle(style: ExcelScript.BorderLineStyle): void {
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      for (let c = this.colStart; c <= this.colEnd; c++) {
+        this.sheet._setBorderStyle(r, c, this.index, style);
+      }
+    }
+  }
+}
+
+/**
+ * Worksheet.getFreezePanes() の戻り値。1シート1状態(rows/columns)だけを
+ * 保持する簡易実装。freezeRows/freezeColumns はそれぞれ自分の次元だけを
+ * 更新し、もう一方は直前の状態を維持する(実際の Excel の「単一の凍結
+ * 矩形」モデルの正確な合成規則は非公開のため、本プロジェクトが呼び出す
+ * 範囲(rows/columns いずれか一方、または freezeAt での同時指定)でのみ
+ * 正しく動作すればよいという割り切り。詳細は report.md 参照)。
+ */
+class MockWorksheetFreezePanes implements ExcelScript.WorksheetFreezePanes {
+  private sheet: MockWorksheet;
+
+  constructor(sheet: MockWorksheet) {
+    this.sheet = sheet;
+  }
+
+  freezeRows(count?: number): void {
+    const rows = count === undefined ? 0 : count;
+    const prev = this.sheet._getFreezePanesState();
+    this.sheet._setFreezePanesState({ rows: rows, columns: prev.columns });
+  }
+
+  freezeColumns(count?: number): void {
+    const columns = count === undefined ? 0 : count;
+    const prev = this.sheet._getFreezePanesState();
+    this.sheet._setFreezePanesState({ rows: prev.rows, columns: columns });
+  }
+
+  freezeAt(frozenRange: ExcelScript.Range | string): void {
+    if (typeof frozenRange === "string") {
+      throw new Error(
+        "MockWorksheetFreezePanes.freezeAt(): 文字列アドレスはこのモックでは未対応です。Range オブジェクトを渡してください。"
+      );
+    }
+    this.sheet._setFreezePanesState({ rows: frozenRange.getRowIndex(), columns: frozenRange.getColumnIndex() });
+  }
+
+  getLocation(): ExcelScript.Range | undefined {
+    const state = this.sheet._getFreezePanesState();
+    if (state.rows === 0 && state.columns === 0) {
+      return undefined;
+    }
+    const rowEnd = Math.max(0, state.rows - 1);
+    const colEnd = Math.max(0, state.columns - 1);
+    return new MockRange(this.sheet, 0, 0, rowEnd, colEnd);
+  }
+
+  unfreeze(): void {
+    this.sheet._setFreezePanesState({ rows: 0, columns: 0 });
+  }
+}
+
+/**
+ * Range.addConditionalFormat() が返す条件付き書式オブジェクト。
+ * 本プロジェクトが対応する3プリセットのうち、ルール設定が必要なのは
+ * cellValue のみ(colorScale/dataBar は Excel既定のまま使う最小実装)。
+ */
+class MockConditionalFormat implements ExcelScript.ConditionalFormat {
+  private cfType: ExcelScript.ConditionalFormatType;
+  private cellValueImpl: MockCellValueConditionalFormat | undefined;
+
+  constructor(type: ExcelScript.ConditionalFormatType) {
+    this.cfType = type;
+    if (type === "cellValue") {
+      this.cellValueImpl = new MockCellValueConditionalFormat();
+    }
+  }
+
+  getCellValue(): ExcelScript.CellValueConditionalFormat | undefined {
+    return this.cellValueImpl;
+  }
+
+  getColorScale(): ExcelScript.ColorScaleConditionalFormat | undefined {
+    return this.cfType === "colorScale" ? {} : undefined;
+  }
+
+  getDataBar(): ExcelScript.DataBarConditionalFormat | undefined {
+    return this.cfType === "dataBar" ? {} : undefined;
+  }
+
+  getType(): ExcelScript.ConditionalFormatType {
+    return this.cfType;
+  }
+}
+
+class MockCellValueConditionalFormat implements ExcelScript.CellValueConditionalFormat {
+  private rule: ExcelScript.ConditionalCellValueRule | undefined;
+  private fillColor = "";
+
+  getFormat(): ExcelScript.ConditionalRangeFormat {
+    const self = this;
+    return {
+      getFill(): ExcelScript.ConditionalRangeFill {
+        return {
+          getColor(): string {
+            return self.fillColor;
+          },
+          setColor(color: string): void {
+            self.fillColor = color;
+          },
+          clear(): void {
+            self.fillColor = "";
+          },
+        };
+      },
+    };
+  }
+
+  getRule(): ExcelScript.ConditionalCellValueRule {
+    if (!this.rule) {
+      throw new Error("MockCellValueConditionalFormat.getRule(): ルールが未設定です(setRule を先に呼んでください)。");
+    }
+    return this.rule;
+  }
+
+  setRule(rule: ExcelScript.ConditionalCellValueRule): void {
+    this.rule = rule;
+  }
 }
 
 class MockRangeFont implements ExcelScript.RangeFont {
@@ -405,6 +924,32 @@ class MockRangeFont implements ExcelScript.RangeFont {
       }
     }
   }
+
+  /** 複数セルにまたがるレンジでは先頭セル(行0・列0)の値だけを返す(getColor/getBold と同様)。 */
+  getItalic(): boolean {
+    return this.sheet._getItalic(this.rowStart, this.colStart);
+  }
+
+  setItalic(italic: boolean): void {
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      for (let c = this.colStart; c <= this.colEnd; c++) {
+        this.sheet._setItalic(r, c, italic);
+      }
+    }
+  }
+
+  /** 複数セルにまたがるレンジでは先頭セル(行0・列0)の値だけを返す。 */
+  getSize(): number {
+    return this.sheet._getFontSize(this.rowStart, this.colStart);
+  }
+
+  setSize(size: number): void {
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      for (let c = this.colStart; c <= this.colEnd; c++) {
+        this.sheet._setFontSize(r, c, size);
+      }
+    }
+  }
 }
 
 class MockRangeFill implements ExcelScript.RangeFill {
@@ -434,6 +979,15 @@ class MockRangeFill implements ExcelScript.RangeFill {
       }
     }
   }
+
+  /** 塗りつぶしをクリアする(空文字列 = 塗りなしに戻す)。 */
+  clear(): void {
+    for (let r = this.rowStart; r <= this.rowEnd; r++) {
+      for (let c = this.colStart; c <= this.colEnd; c++) {
+        this.sheet._setFillColor(r, c, "");
+      }
+    }
+  }
 }
 
 export class MockWorksheet implements ExcelScript.Worksheet {
@@ -444,11 +998,27 @@ export class MockWorksheet implements ExcelScript.Worksheet {
   private formulas: Map<string, string> = new Map();
   private fontColors: Map<string, string> = new Map();
   private bold: Map<string, boolean> = new Map();
+  private italic: Map<string, boolean> = new Map();
+  private fontSizes: Map<string, number> = new Map();
   private fillColors: Map<string, string> = new Map();
   private numberFormats: Map<string, string> = new Map();
+  private textOrientations: Map<string, number> = new Map();
+  private borderStyles: Map<string, ExcelScript.BorderLineStyle> = new Map();
+  private borderColors: Map<string, string> = new Map();
+  private hAlignments: Map<string, ExcelScript.HorizontalAlignment> = new Map();
+  private vAlignments: Map<string, ExcelScript.VerticalAlignment> = new Map();
+  private wrapTexts: Map<string, boolean> = new Map();
   private tables: MockTable[] = [];
   private mergedAreas: MergedArea[] = [];
   private comments: Map<string, MockComment> = new Map();
+  // 行・列単位の状態(セル単位ではなく行/列インデックスをキーにした Map。
+  // 実際の ExcelScript でも非表示・列幅・フリーズペインは行/列単位の
+  // プロパティであり、セル単位には存在しない)。
+  private hiddenRows: Set<number> = new Set();
+  private hiddenColumns: Set<number> = new Set();
+  private columnWidths: Map<number, number> = new Map();
+  private freezePanesState: FreezePanesState = { rows: 0, columns: 0 };
+  private conditionalFormats: Array<{ area: MergedArea; cf: MockConditionalFormat }> = [];
 
   constructor(workbook: MockWorkbook, name: string) {
     this.workbook = workbook;
@@ -565,7 +1135,245 @@ export class MockWorksheet implements ExcelScript.Worksheet {
     return comment;
   }
 
+  /** ワークシートをブックから削除する。 */
+  delete(): void {
+    this.workbook._removeWorksheet(this);
+  }
+
+  /** ブック内でのこのワークシートの位置(0-based)を取得する。 */
+  getPosition(): number {
+    return this.workbook._indexOfWorksheet(this);
+  }
+
+  /** ブック内の指定位置(0-based)にこのワークシートを移動する。 */
+  setPosition(position: number): void {
+    this.workbook._moveWorksheet(this, position);
+  }
+
+  /** 開始行・開始列インデックス(0-based)と行数・列数を指定してレンジを取得する。 */
+  getRangeByIndexes(startRow: number, startColumn: number, rowCount: number, columnCount: number): ExcelScript.Range {
+    if (rowCount <= 0 || columnCount <= 0) {
+      throw new Error("MockWorksheet.getRangeByIndexes(): rowCount/columnCount は正の整数で指定してください。");
+    }
+    return new MockRange(this, startRow, startColumn, startRow + rowCount - 1, startColumn + columnCount - 1);
+  }
+
+  /** ウィンドウ枠の固定(フリーズペイン)を操作するオブジェクトを取得する。 */
+  getFreezePanes(): ExcelScript.WorksheetFreezePanes {
+    return new MockWorksheetFreezePanes(this);
+  }
+
   // --- 以下は MockRange / テストコードから使う内部ヘルパー(ExcelScript API ではない) ---
+
+  /** セル単位で "row,col" キーを持つ内部ストレージ一覧(insert/delete の一括シフト対象)。 */
+  private _cellKeyedMaps(): Map<string, unknown>[] {
+    return [
+      this.values,
+      this.formulas,
+      this.fontColors,
+      this.bold,
+      this.italic,
+      this.fontSizes,
+      this.fillColors,
+      this.numberFormats,
+      this.textOrientations,
+      this.hAlignments,
+      this.vAlignments,
+      this.wrapTexts,
+      this.comments,
+    ];
+  }
+
+  /** "row,col,index" のような複合キーを持つ内部ストレージ一覧(insert/delete の一括シフト対象)。 */
+  private _compositeKeyedMaps(): Map<string, unknown>[] {
+    return [this.borderStyles, this.borderColors];
+  }
+
+  /**
+   * rowIndex(0-based)の位置に count 行分の空行を挿入し、[colStart, colEnd]
+   * の列範囲に含まれるセルデータを下にシフトする(Range.insert(down) の
+   * 実装本体。呼び出し元(MockRange.insert)が getEntireRow() 経由で
+   * colStart=0, colEnd=MAX_MOCK_COLUMNS-1 を渡せば「行全体の挿入」になる)。
+   */
+  _insertRows(rowIndex: number, count: number, colStart: number, colEnd: number): void {
+    const maps = this._cellKeyedMaps().concat(this._compositeKeyedMaps());
+    for (const map of maps) {
+      shiftKeyedMap(map, function (row, col) {
+        if (col < colStart || col > colEnd || row < rowIndex) {
+          return { keep: true };
+        }
+        return { keep: true, newRow: row + count };
+      });
+    }
+    const newHidden = new Set<number>();
+    this.hiddenRows.forEach(function (r) {
+      newHidden.add(r >= rowIndex ? r + count : r);
+    });
+    this.hiddenRows = newHidden;
+    this.mergedAreas = this.mergedAreas.map(function (a) {
+      return shiftAreaForInsertRows(a, colStart, colEnd, rowIndex, count);
+    });
+    // 条件付き書式の対象領域も結合セル領域と同じルールでシフトする
+    // (レビュー Round 1 [must 1] 対応: 以前はここが漏れていた)。
+    this.conditionalFormats = this.conditionalFormats.map(function (e) {
+      return { area: shiftAreaForInsertRows(e.area, colStart, colEnd, rowIndex, count), cf: e.cf };
+    });
+  }
+
+  /** colIndex(0-based)の位置に count 列分の空列を挿入する(_insertRows の列版)。 */
+  _insertColumns(colIndex: number, count: number, rowStart: number, rowEnd: number): void {
+    const maps = this._cellKeyedMaps().concat(this._compositeKeyedMaps());
+    for (const map of maps) {
+      shiftKeyedMap(map, function (row, col) {
+        if (row < rowStart || row > rowEnd || col < colIndex) {
+          return { keep: true };
+        }
+        return { keep: true, newCol: col + count };
+      });
+    }
+    const newColumnWidths = new Map<number, number>();
+    this.columnWidths.forEach(function (width, col) {
+      newColumnWidths.set(col >= colIndex ? col + count : col, width);
+    });
+    this.columnWidths = newColumnWidths;
+    const newHidden = new Set<number>();
+    this.hiddenColumns.forEach(function (c) {
+      newHidden.add(c >= colIndex ? c + count : c);
+    });
+    this.hiddenColumns = newHidden;
+    this.mergedAreas = this.mergedAreas.map(function (a) {
+      return shiftAreaForInsertColumns(a, rowStart, rowEnd, colIndex, count);
+    });
+    this.conditionalFormats = this.conditionalFormats.map(function (e) {
+      return { area: shiftAreaForInsertColumns(e.area, rowStart, rowEnd, colIndex, count), cf: e.cf };
+    });
+  }
+
+  /**
+   * [rowIndex, rowIndex+count-1] の行を削除し、[colStart, colEnd] の列範囲に
+   * 含まれるセルデータを上にシフトする(Range.delete(up) の実装本体)。
+   */
+  _deleteRows(rowIndex: number, count: number, colStart: number, colEnd: number): void {
+    const deleteEnd = rowIndex + count - 1;
+    const maps = this._cellKeyedMaps().concat(this._compositeKeyedMaps());
+    for (const map of maps) {
+      shiftKeyedMap(map, function (row, col) {
+        if (col < colStart || col > colEnd) {
+          return { keep: true };
+        }
+        if (row >= rowIndex && row <= deleteEnd) {
+          return { keep: false };
+        }
+        if (row > deleteEnd) {
+          return { keep: true, newRow: row - count };
+        }
+        return { keep: true };
+      });
+    }
+    const newHidden = new Set<number>();
+    this.hiddenRows.forEach(function (r) {
+      if (r >= rowIndex && r <= deleteEnd) {
+        return;
+      }
+      newHidden.add(r > deleteEnd ? r - count : r);
+    });
+    this.hiddenRows = newHidden;
+    // 削除範囲が領域を完全に含む(消滅)/完全に避ける(無関係 or シフトのみ)/
+    // 部分的にしか重ならない(縮小)の3パターンを shiftAreaForDeleteRows に
+    // 一元化している(レビュー Round 1 [must 2] 対応: 以前は部分オーバーラップ
+    // のケースで寸法が縮まらないまま残っていた)。
+    this.mergedAreas = this.mergedAreas
+      .map(function (a) {
+        return shiftAreaForDeleteRows(a, colStart, colEnd, rowIndex, deleteEnd, count);
+      })
+      .filter(function (a): a is MergedArea {
+        return a !== null;
+      });
+    // 条件付き書式の対象領域も同じルールで縮小・シフトする(レビュー Round 1 [must 1] 対応)。
+    this.conditionalFormats = this.conditionalFormats
+      .map(function (e) {
+        const newArea = shiftAreaForDeleteRows(e.area, colStart, colEnd, rowIndex, deleteEnd, count);
+        return newArea ? { area: newArea, cf: e.cf } : null;
+      })
+      .filter(function (e): e is { area: MergedArea; cf: MockConditionalFormat } {
+        return e !== null;
+      });
+  }
+
+  /** [colIndex, colIndex+count-1] の列を削除する(_deleteRows の列版)。 */
+  _deleteColumns(colIndex: number, count: number, rowStart: number, rowEnd: number): void {
+    const deleteEnd = colIndex + count - 1;
+    const maps = this._cellKeyedMaps().concat(this._compositeKeyedMaps());
+    for (const map of maps) {
+      shiftKeyedMap(map, function (row, col) {
+        if (row < rowStart || row > rowEnd) {
+          return { keep: true };
+        }
+        if (col >= colIndex && col <= deleteEnd) {
+          return { keep: false };
+        }
+        if (col > deleteEnd) {
+          return { keep: true, newCol: col - count };
+        }
+        return { keep: true };
+      });
+    }
+    const newColumnWidths = new Map<number, number>();
+    this.columnWidths.forEach(function (width, col) {
+      if (col >= colIndex && col <= deleteEnd) {
+        return;
+      }
+      newColumnWidths.set(col > deleteEnd ? col - count : col, width);
+    });
+    this.columnWidths = newColumnWidths;
+    const newHidden = new Set<number>();
+    this.hiddenColumns.forEach(function (c) {
+      if (c >= colIndex && c <= deleteEnd) {
+        return;
+      }
+      newHidden.add(c > deleteEnd ? c - count : c);
+    });
+    this.hiddenColumns = newHidden;
+    this.mergedAreas = this.mergedAreas
+      .map(function (a) {
+        return shiftAreaForDeleteColumns(a, rowStart, rowEnd, colIndex, deleteEnd, count);
+      })
+      .filter(function (a): a is MergedArea {
+        return a !== null;
+      });
+    this.conditionalFormats = this.conditionalFormats
+      .map(function (e) {
+        const newArea = shiftAreaForDeleteColumns(e.area, rowStart, rowEnd, colIndex, deleteEnd, count);
+        return newArea ? { area: newArea, cf: e.cf } : null;
+      })
+      .filter(function (e): e is { area: MergedArea; cf: MockConditionalFormat } {
+        return e !== null;
+      });
+  }
+
+  /** 条件付き書式を追加する(Range.addConditionalFormat の実装本体)。 */
+  _addConditionalFormat(
+    rowStart: number,
+    colStart: number,
+    rowEnd: number,
+    colEnd: number,
+    type: ExcelScript.ConditionalFormatType
+  ): MockConditionalFormat {
+    const cf = new MockConditionalFormat(type);
+    this.conditionalFormats.push({ area: { rowStart: rowStart, colStart: colStart, rowEnd: rowEnd, colEnd: colEnd }, cf: cf });
+    return cf;
+  }
+
+  /** 指定範囲に重なる条件付き書式一覧を取得する(Range.getConditionalFormats の実装本体)。 */
+  _getConditionalFormatsOverlapping(rowStart: number, colStart: number, rowEnd: number, colEnd: number): MockConditionalFormat[] {
+    return this.conditionalFormats
+      .filter(function (e) {
+        return e.area.rowStart <= rowEnd && e.area.rowEnd >= rowStart && e.area.colStart <= colEnd && e.area.colEnd >= colStart;
+      })
+      .map(function (e) {
+        return e.cf;
+      });
+  }
 
   _clearValue(row: number, col: number): void {
     this.values.delete(row + "," + col);
@@ -575,8 +1383,18 @@ export class MockWorksheet implements ExcelScript.Worksheet {
   _clearFormat(row: number, col: number): void {
     this.fontColors.delete(row + "," + col);
     this.bold.delete(row + "," + col);
+    this.italic.delete(row + "," + col);
+    this.fontSizes.delete(row + "," + col);
     this.fillColors.delete(row + "," + col);
     this.numberFormats.delete(row + "," + col);
+    this.textOrientations.delete(row + "," + col);
+    this.hAlignments.delete(row + "," + col);
+    this.vAlignments.delete(row + "," + col);
+    this.wrapTexts.delete(row + "," + col);
+    for (const index of BORDER_INDEXES) {
+      this.borderStyles.delete(row + "," + col + "," + index);
+      this.borderColors.delete(row + "," + col + "," + index);
+    }
   }
 
   _addMergedArea(rowStart: number, colStart: number, rowEnd: number, colEnd: number): void {
@@ -652,6 +1470,140 @@ export class MockWorksheet implements ExcelScript.Worksheet {
 
   _setNumberFormat(row: number, col: number, format: string): void {
     this.numberFormats.set(row + "," + col, format);
+  }
+
+  _getItalic(row: number, col: number): boolean {
+    const v = this.italic.get(row + "," + col);
+    return v === undefined ? false : v;
+  }
+
+  _setItalic(row: number, col: number, italic: boolean): void {
+    this.italic.set(row + "," + col, italic);
+  }
+
+  _getFontSize(row: number, col: number): number {
+    const v = this.fontSizes.get(row + "," + col);
+    return v === undefined ? 11 : v;
+  }
+
+  _setFontSize(row: number, col: number, size: number): void {
+    this.fontSizes.set(row + "," + col, size);
+  }
+
+  _getTextOrientation(row: number, col: number): number {
+    const v = this.textOrientations.get(row + "," + col);
+    return v === undefined ? 0 : v;
+  }
+
+  _setTextOrientation(row: number, col: number, orientation: number): void {
+    this.textOrientations.set(row + "," + col, orientation);
+  }
+
+  _getBorderStyle(row: number, col: number, index: ExcelScript.BorderIndex): ExcelScript.BorderLineStyle {
+    const v = this.borderStyles.get(row + "," + col + "," + index);
+    return v === undefined ? "none" : v;
+  }
+
+  _setBorderStyle(row: number, col: number, index: ExcelScript.BorderIndex, style: ExcelScript.BorderLineStyle): void {
+    this.borderStyles.set(row + "," + col + "," + index, style);
+  }
+
+  _getBorderColor(row: number, col: number, index: ExcelScript.BorderIndex): string {
+    const v = this.borderColors.get(row + "," + col + "," + index);
+    return v === undefined ? "" : v;
+  }
+
+  _setBorderColor(row: number, col: number, index: ExcelScript.BorderIndex, color: string): void {
+    this.borderColors.set(row + "," + col + "," + index, color);
+  }
+
+  _getHorizontalAlignment(row: number, col: number): ExcelScript.HorizontalAlignment {
+    const v = this.hAlignments.get(row + "," + col);
+    return v === undefined ? "general" : v;
+  }
+
+  _setHorizontalAlignment(row: number, col: number, align: ExcelScript.HorizontalAlignment): void {
+    this.hAlignments.set(row + "," + col, align);
+  }
+
+  _getVerticalAlignment(row: number, col: number): ExcelScript.VerticalAlignment {
+    const v = this.vAlignments.get(row + "," + col);
+    return v === undefined ? "bottom" : v;
+  }
+
+  _setVerticalAlignment(row: number, col: number, align: ExcelScript.VerticalAlignment): void {
+    this.vAlignments.set(row + "," + col, align);
+  }
+
+  _getWrapText(row: number, col: number): boolean {
+    const v = this.wrapTexts.get(row + "," + col);
+    return v === undefined ? false : v;
+  }
+
+  _setWrapText(row: number, col: number, wrap: boolean): void {
+    this.wrapTexts.set(row + "," + col, wrap);
+  }
+
+  /** 行が非表示かどうか(単一行、0-based)。 */
+  _isRowHidden(row: number): boolean {
+    return this.hiddenRows.has(row);
+  }
+
+  _setRowHidden(row: number, hidden: boolean): void {
+    if (hidden) {
+      this.hiddenRows.add(row);
+    } else {
+      this.hiddenRows.delete(row);
+    }
+  }
+
+  /** 列が非表示かどうか(単一列、0-based)。 */
+  _isColumnHidden(col: number): boolean {
+    return this.hiddenColumns.has(col);
+  }
+
+  _setColumnHidden(col: number, hidden: boolean): void {
+    if (hidden) {
+      this.hiddenColumns.add(col);
+    } else {
+      this.hiddenColumns.delete(col);
+    }
+  }
+
+  _getColumnWidth(col: number): number {
+    const v = this.columnWidths.get(col);
+    return v === undefined ? DEFAULT_COLUMN_WIDTH : v;
+  }
+
+  _setColumnWidth(col: number, width: number): void {
+    this.columnWidths.set(col, width);
+  }
+
+  /**
+   * 列の内容に合わせて列幅を自動調整する(簡易シミュレーション)。実際の
+   * Excel のフォント計測は再現せず、「セル内の文字列表現のうち最長のもの」
+   * を元にした単純な計算式で近似する(このモックでの相対比較にのみ使える
+   * 近似値であり、実機の px 値とは一致しない)。
+   */
+  _autofitColumn(col: number, rowStart: number, rowEnd: number): void {
+    let maxLen = 0;
+    for (let r = rowStart; r <= rowEnd; r++) {
+      const v = this._getValue(r, col);
+      const len = v === "" ? 0 : String(v).length;
+      if (len > maxLen) {
+        maxLen = len;
+      }
+    }
+    const width = Math.max(DEFAULT_COLUMN_WIDTH, maxLen * 7 + 12);
+    this._setColumnWidth(col, width);
+  }
+
+  _getFreezePanesState(): FreezePanesState {
+    return this.freezePanesState;
+  }
+
+  _setFreezePanesState(state: FreezePanesState): void {
+    this.freezePanesState = state;
   }
 }
 
@@ -808,12 +1760,13 @@ export class MockNamedItem implements ExcelScript.NamedItem {
 
 export class MockWorkbook implements ExcelScript.Workbook {
   private worksheets: MockWorksheet[] = [];
-  // アクティブシートはシート名の文字列ではなく配列内インデックスで保持する。
-  // 名前で保持すると MockWorksheet.setName() でシート名を変更した際に
-  // 追従できず、以後 getActiveWorksheet() が例外を投げてしまう
-  // (T002 レビュー [nit] で指摘済み)。インデックス保持ならリネームの影響を
-  // 受けない。
-  private activeSheetIndex: number = 0;
+  // アクティブシートは、シート名の文字列でも配列内インデックスでもなく
+  // MockWorksheet オブジェクトへの参照そのもので保持する。
+  // 名前で保持すると setName() でのリネームに追従できず(T002 レビュー
+  // [nit] で指摘済み)、インデックスで保持すると T005 で追加した
+  // setPosition()(配列内での並べ替え)や delete()(配列からの除去)で
+  // 別のシートを指してしまう。オブジェクト参照ならどちらの影響も受けない。
+  private activeWorksheet: MockWorksheet;
   private namedItems: MockNamedItem[] = [];
   private tableNameSeq: number = 1;
 
@@ -822,7 +1775,7 @@ export class MockWorkbook implements ExcelScript.Workbook {
     for (const name of names) {
       this.worksheets.push(new MockWorksheet(this, name));
     }
-    this.activeSheetIndex = 0;
+    this.activeWorksheet = this.worksheets[0];
   }
 
   getWorksheets(): ExcelScript.Worksheet[] {
@@ -834,11 +1787,7 @@ export class MockWorkbook implements ExcelScript.Workbook {
   }
 
   getActiveWorksheet(): ExcelScript.Worksheet {
-    const sheet = this.worksheets[this.activeSheetIndex];
-    if (!sheet) {
-      throw new Error("MockWorkbook: アクティブシート(index " + this.activeSheetIndex + ")が見つかりません。");
-    }
-    return sheet;
+    return this.activeWorksheet;
   }
 
   addWorksheet(name?: string): ExcelScript.Worksheet {
@@ -866,11 +1815,51 @@ export class MockWorkbook implements ExcelScript.Workbook {
 
   /** テスト用ヘルパー: アクティブシートを切り替える(ExcelScript 標準 API にはない)。 */
   setActiveWorksheet(name: string): void {
-    const index = this.worksheets.findIndex(function (w) { return w.getName() === name; });
-    if (index < 0) {
+    const sheet = this.worksheets.find(function (w) { return w.getName() === name; });
+    if (!sheet) {
       throw new Error("MockWorkbook.setActiveWorksheet: シート '" + name + "' が見つかりません。");
     }
-    this.activeSheetIndex = index;
+    this.activeWorksheet = sheet as MockWorksheet;
+  }
+
+  /** MockWorksheet.getPosition()/delete()/setPosition() から呼ばれる内部ヘルパー: 配列内でのインデックスを返す。 */
+  _indexOfWorksheet(sheet: MockWorksheet): number {
+    return this.worksheets.indexOf(sheet);
+  }
+
+  /**
+   * MockWorksheet.setPosition() の実装本体。position は範囲外なら
+   * 配列の先頭/末尾にクランプする(実際の ExcelScript の厳密な境界動作は
+   * 非公開のため、本プロジェクトが使う範囲での妥当な近似)。
+   */
+  _moveWorksheet(sheet: MockWorksheet, position: number): void {
+    const current = this.worksheets.indexOf(sheet);
+    if (current < 0) {
+      throw new Error("MockWorkbook._moveWorksheet: 対象のワークシートがこのブックに属していません。");
+    }
+    this.worksheets.splice(current, 1);
+    const clamped = Math.max(0, Math.min(position, this.worksheets.length));
+    this.worksheets.splice(clamped, 0, sheet);
+  }
+
+  /**
+   * MockWorksheet.delete() の実装本体。アクティブシートを削除した場合は、
+   * 実際の Excel と同様に別のシートへアクティブを切り替える
+   * (削除位置の次のシート、無ければ直前のシート)。
+   */
+  _removeWorksheet(sheet: MockWorksheet): void {
+    const index = this.worksheets.indexOf(sheet);
+    if (index < 0) {
+      throw new Error("MockWorkbook._removeWorksheet: 対象のワークシートがこのブックに属していません。");
+    }
+    this.worksheets.splice(index, 1);
+    if (this.activeWorksheet === sheet) {
+      const fallback = this.worksheets[index] || this.worksheets[index - 1];
+      if (!fallback) {
+        throw new Error("MockWorkbook._removeWorksheet: 最後のワークシートは削除できません。");
+      }
+      this.activeWorksheet = fallback;
+    }
   }
 
   /** MockWorksheet.addTable() から呼ばれる、ワークブック全体で一意なテーブル名を採番する内部ヘルパー。 */

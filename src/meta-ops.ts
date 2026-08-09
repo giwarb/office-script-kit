@@ -142,6 +142,39 @@ function dispatch(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptio
       return appendRows(workbook, op, options);
     case "clearRange":
       return clearRange(workbook, op, options);
+    // C. 構造系(docs/SPEC.md 参照)。
+    case "addSheet":
+      return addSheet(workbook, op, options);
+    case "renameSheet":
+      return renameSheet(workbook, op, options);
+    case "deleteSheet":
+      return deleteSheet(workbook, op, options);
+    case "createTable":
+      return createTable(workbook, op, options);
+    case "insertRows":
+      return insertRows(workbook, op, options);
+    case "insertColumns":
+      return insertColumns(workbook, op, options);
+    case "deleteRows":
+      return deleteRows(workbook, op, options);
+    case "deleteColumns":
+      return deleteColumns(workbook, op, options);
+    // D. 整形系(docs/SPEC.md 参照)。
+    case "applyFormat":
+      return applyFormat(workbook, op, options);
+    case "autofitColumns":
+      return autofitColumns(workbook, op, options);
+    case "setColumnWidth":
+      return setColumnWidth(workbook, op, options);
+    case "freezePanes":
+      return freezePanes(workbook, op, options);
+    case "conditionalFormat":
+      return conditionalFormatOp(workbook, op, options);
+    // A. 観察系の残り(docs/SPEC.md 参照)。
+    case "getLayoutMap":
+      return getLayoutMap(workbook, op);
+    case "captureRangeImage":
+      return captureRangeImage(workbook, op);
     // F. メタ(docs/SPEC.md 参照)。
     case "assert":
       return assertOp(workbook, op);
@@ -1531,6 +1564,1091 @@ function requireEnum(op: MetaOp, name: string, allowed: string[]): string {
   return v;
 }
 
+// ---- C. 構造系ハンドラ(docs/SPEC.md 参照)----
+//
+// 破壊的操作(deleteSheet/deleteRows/deleteColumns)は confirm: true を必須と
+// する(requireConfirm)。ただし confirm のチェックは dryRun のときはスキップ
+// する(dryRun はブックを一切変更しないため、確定前に安全に中身を覗く目的を
+// 損なわないよう、実行時(dryRun でないとき)のみ確認する。レビュー Round 1
+// [should] 対応。詳細な理由は report.md「confirm と dryRun の実行順序」参照)。
+// 他のパラメータ検証(sheet 存在確認・at/count の型など)は他の操作と同様に
+// dryRun でも必ず実行する。
+
+/** 破壊的操作の暴発防止。confirm: true が明示されていなければ CONFIRM_REQUIRED。 */
+function requireConfirm(op: MetaOp): void {
+  if ((op as { [key: string]: unknown }).confirm !== true) {
+    throw metaError(
+      "CONFIRM_REQUIRED",
+      "この操作は破壊的です。confirm: true を指定して再実行してください。",
+      "op に \"confirm\": true を追加してください。誤操作防止のため既定では実行されません。"
+    );
+  }
+}
+
+interface AddSheetResult {
+  name: string;
+  position: number | null;
+  dryRun: boolean;
+}
+
+function addSheet(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): AddSheetResult {
+  const name = requireString(op, "name");
+  const position = optionalNonNegativeInteger(op, "position", undefined);
+  if (workbook.getWorksheet(name)) {
+    throw metaError(
+      "SHEET_EXISTS",
+      "シート '" + name + "' は既に存在します。",
+      "別の名前を指定するか、renameSheet で既存シートをリネームしてください。"
+    );
+  }
+
+  const dryRun = isDryRun(options);
+  if (dryRun) {
+    return { name: name, position: position === undefined ? null : position, dryRun: true };
+  }
+  const sheet = workbook.addWorksheet(name);
+  if (position !== undefined) {
+    sheet.setPosition(position);
+  }
+  return { name: name, position: sheet.getPosition(), dryRun: false };
+}
+
+interface RenameSheetResult {
+  sheet: string;
+  newName: string;
+  dryRun: boolean;
+}
+
+function renameSheet(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): RenameSheetResult {
+  const sheetName = requireString(op, "sheet");
+  const newName = requireString(op, "newName");
+  const sheet = resolveWorksheet(workbook, sheetName);
+  if (newName !== sheetName && workbook.getWorksheet(newName)) {
+    throw metaError(
+      "SHEET_EXISTS",
+      "シート '" + newName + "' は既に存在します。",
+      "別の名前を指定してください。"
+    );
+  }
+
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    sheet.setName(newName);
+  }
+  return { sheet: sheetName, newName: newName, dryRun: dryRun };
+}
+
+interface DeleteSheetResult {
+  sheet: string;
+  dryRun: boolean;
+}
+
+function deleteSheet(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): DeleteSheetResult {
+  const sheetName = requireString(op, "sheet");
+  const sheet = resolveWorksheet(workbook, sheetName);
+
+  // confirm は実行時のみ必須にする(dryRun はブックを変更しないため、確定前の
+  // 安全なプレビューを妨げない。レビュー Round 1 [should] 対応。詳細は
+  // report.md「confirm と dryRun の実行順序」参照)。
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    requireConfirm(op);
+    sheet.delete();
+  }
+  return { sheet: sheetName, dryRun: dryRun };
+}
+
+interface CreateTableResult {
+  target: string;
+  name: string | null;
+  hasHeaders: boolean;
+  dryRun: boolean;
+}
+
+function createTable(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): CreateTableResult {
+  const target = requireString(op, "target");
+  const hasHeaders = optionalBoolean(op, "hasHeaders", true);
+  const nameParam = (op as { [key: string]: unknown }).name;
+  if (nameParam !== undefined && (typeof nameParam !== "string" || nameParam.length === 0)) {
+    throw metaError("INVALID_PARAMS", "パラメータ 'name' は空でない文字列で指定してください。");
+  }
+  const name = nameParam as string | undefined;
+  // docs/SPEC.md のエラーコード一覧に「テーブル名重複」用のコードは無いため、
+  // INVALID_PARAMS として扱う(report.md に設計判断として記録)。
+  if (name && findTable(workbook, name)) {
+    throw metaError(
+      "INVALID_PARAMS",
+      "テーブル名 '" + name + "' は既に使われています。",
+      "別のテーブル名を指定するか、name を省略して自動採番させてください。"
+    );
+  }
+
+  const parsed = splitTarget(target, workbook.getActiveWorksheet().getName());
+  const sheet = resolveWorksheet(workbook, parsed.sheetName);
+  var range: ExcelScript.Range;
+  try {
+    range = sheet.getRange(parsed.rangeAddress);
+  } catch (e) {
+    throw metaError(
+      "INVALID_RANGE",
+      "不正なターゲットです: " + target,
+      "A1 形式(例 'A1:C10')で、ヘッダを含む範囲を指定してください。"
+    );
+  }
+
+  const dryRun = isDryRun(options);
+  if (dryRun) {
+    return { target: range.getAddress(), name: name || null, hasHeaders: hasHeaders, dryRun: true };
+  }
+
+  var table: ExcelScript.Table;
+  try {
+    table = sheet.addTable(range.getAddress(), hasHeaders);
+  } catch (e) {
+    throw metaError(
+      "INVALID_RANGE",
+      "テーブルを作成できませんでした: " + (e instanceof Error ? e.message : String(e)),
+      "対象範囲が他のテーブルと重なっていないか、getWorkbookInfo で確認してください。"
+    );
+  }
+  if (name) {
+    table.setName(name);
+  }
+  return { target: range.getAddress(), name: table.getName(), hasHeaders: hasHeaders, dryRun: false };
+}
+
+interface InsertRowsResult {
+  sheet: string;
+  at: number;
+  count: number;
+  address: string | null;
+  dryRun: boolean;
+}
+
+function insertRows(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): InsertRowsResult {
+  const sheetName = requireString(op, "sheet");
+  const at = requirePositiveInteger(op, "at");
+  const count = requirePositiveInteger(op, "count");
+  const sheet = resolveWorksheet(workbook, sheetName);
+
+  const dryRun = isDryRun(options);
+  if (dryRun) {
+    return { sheet: sheetName, at: at, count: count, address: null, dryRun: true };
+  }
+  const target = sheet.getRangeByIndexes(at - 1, 0, count, 1).getEntireRow();
+  const inserted = target.insert("down");
+  return { sheet: sheetName, at: at, count: count, address: inserted.getAddress(), dryRun: false };
+}
+
+interface InsertColumnsResult {
+  sheet: string;
+  at: number;
+  count: number;
+  address: string | null;
+  dryRun: boolean;
+}
+
+function insertColumns(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): InsertColumnsResult {
+  const sheetName = requireString(op, "sheet");
+  const at = requirePositiveInteger(op, "at");
+  const count = requirePositiveInteger(op, "count");
+  const sheet = resolveWorksheet(workbook, sheetName);
+
+  const dryRun = isDryRun(options);
+  if (dryRun) {
+    return { sheet: sheetName, at: at, count: count, address: null, dryRun: true };
+  }
+  const target = sheet.getRangeByIndexes(0, at - 1, 1, count).getEntireColumn();
+  const inserted = target.insert("right");
+  return { sheet: sheetName, at: at, count: count, address: inserted.getAddress(), dryRun: false };
+}
+
+interface DeleteRowsResult {
+  sheet: string;
+  at: number;
+  count: number;
+  dryRun: boolean;
+}
+
+function deleteRows(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): DeleteRowsResult {
+  const sheetName = requireString(op, "sheet");
+  const at = requirePositiveInteger(op, "at");
+  const count = requirePositiveInteger(op, "count");
+  const sheet = resolveWorksheet(workbook, sheetName);
+
+  // confirm は実行時のみ必須(deleteSheet と同じ方針。report.md 参照)。
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    requireConfirm(op);
+    const target = sheet.getRangeByIndexes(at - 1, 0, count, 1).getEntireRow();
+    target.delete("up");
+  }
+  return { sheet: sheetName, at: at, count: count, dryRun: dryRun };
+}
+
+interface DeleteColumnsResult {
+  sheet: string;
+  at: number;
+  count: number;
+  dryRun: boolean;
+}
+
+function deleteColumns(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): DeleteColumnsResult {
+  const sheetName = requireString(op, "sheet");
+  const at = requirePositiveInteger(op, "at");
+  const count = requirePositiveInteger(op, "count");
+  const sheet = resolveWorksheet(workbook, sheetName);
+
+  // confirm は実行時のみ必須(deleteSheet と同じ方針。report.md 参照)。
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    requireConfirm(op);
+    const target = sheet.getRangeByIndexes(0, at - 1, 1, count).getEntireColumn();
+    target.delete("left");
+  }
+  return { sheet: sheetName, at: at, count: count, dryRun: dryRun };
+}
+
+// ---- D. 整形系ハンドラ(docs/SPEC.md 参照)----
+
+var H_ALIGN_VALUES = ["general", "left", "center", "right", "fill", "justify", "centerAcrossSelection", "distributed"];
+var V_ALIGN_VALUES = ["top", "center", "bottom", "justify", "distributed"];
+var BORDERS_PRESET_VALUES = ["all", "outline", "none"];
+var BORDER_EDGE_INDEXES: ExcelScript.BorderIndex[] = ["edgeTop", "edgeBottom", "edgeLeft", "edgeRight"];
+var BORDER_INSIDE_INDEXES: ExcelScript.BorderIndex[] = ["insideHorizontal", "insideVertical"];
+
+interface ApplyFormatResult {
+  address: string;
+  applied: string[];
+  dryRun: boolean;
+}
+
+/**
+ * applyFormat: format オブジェクトの各フィールドを検証してから(dryRun でも
+ * 検証は必ず行う。他ハンドラと同じ方針)、dryRun でなければレンジに適用する。
+ * SPEC の format フィールド(numberFormat/bold/italic/fontSize/fontColor/
+ * fill/hAlign/vAlign/wrap/borders)を1命令で束ねて適用する複合命令。
+ */
+function applyFormat(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): ApplyFormatResult {
+  const target = requireString(op, "target");
+  const formatParam = (op as { [key: string]: unknown }).format;
+  if (!formatParam || typeof formatParam !== "object" || Array.isArray(formatParam)) {
+    throw metaError(
+      "INVALID_PARAMS",
+      "パラメータ 'format' はオブジェクトで指定してください。",
+      "op に \"format\": { \"bold\": true } のように指定してください。"
+    );
+  }
+  const format = formatParam as { [key: string]: unknown };
+  const range = resolveTargetRange(workbook, target);
+  const applied: string[] = [];
+
+  var numberFormat: string | undefined;
+  if (format.numberFormat !== undefined) {
+    if (typeof format.numberFormat !== "string") {
+      throw metaError("INVALID_PARAMS", "format.numberFormat は文字列で指定してください。");
+    }
+    numberFormat = format.numberFormat;
+    applied.push("numberFormat");
+  }
+  var bold: boolean | undefined;
+  if (format.bold !== undefined) {
+    if (typeof format.bold !== "boolean") {
+      throw metaError("INVALID_PARAMS", "format.bold は真偽値で指定してください。");
+    }
+    bold = format.bold;
+    applied.push("bold");
+  }
+  var italic: boolean | undefined;
+  if (format.italic !== undefined) {
+    if (typeof format.italic !== "boolean") {
+      throw metaError("INVALID_PARAMS", "format.italic は真偽値で指定してください。");
+    }
+    italic = format.italic;
+    applied.push("italic");
+  }
+  var fontSize: number | undefined;
+  if (format.fontSize !== undefined) {
+    if (typeof format.fontSize !== "number" || !isFinite(format.fontSize) || format.fontSize <= 0) {
+      throw metaError("INVALID_PARAMS", "format.fontSize は正の数値で指定してください。");
+    }
+    fontSize = format.fontSize;
+    applied.push("fontSize");
+  }
+  var fontColor: string | undefined;
+  if (format.fontColor !== undefined) {
+    if (typeof format.fontColor !== "string") {
+      throw metaError("INVALID_PARAMS", "format.fontColor は文字列で指定してください。");
+    }
+    fontColor = format.fontColor;
+    applied.push("fontColor");
+  }
+  var fill: string | undefined;
+  if (format.fill !== undefined) {
+    if (typeof format.fill !== "string") {
+      throw metaError("INVALID_PARAMS", "format.fill は文字列(色コードまたは \"none\")で指定してください。");
+    }
+    fill = format.fill;
+    applied.push("fill");
+  }
+  var hAlign: string | undefined;
+  if (format.hAlign !== undefined) {
+    if (typeof format.hAlign !== "string" || H_ALIGN_VALUES.indexOf(format.hAlign) < 0) {
+      throw metaError("INVALID_PARAMS", "format.hAlign は " + H_ALIGN_VALUES.join("/") + " のいずれかで指定してください。");
+    }
+    hAlign = format.hAlign;
+    applied.push("hAlign");
+  }
+  var vAlign: string | undefined;
+  if (format.vAlign !== undefined) {
+    if (typeof format.vAlign !== "string" || V_ALIGN_VALUES.indexOf(format.vAlign) < 0) {
+      throw metaError("INVALID_PARAMS", "format.vAlign は " + V_ALIGN_VALUES.join("/") + " のいずれかで指定してください。");
+    }
+    vAlign = format.vAlign;
+    applied.push("vAlign");
+  }
+  var wrap: boolean | undefined;
+  if (format.wrap !== undefined) {
+    if (typeof format.wrap !== "boolean") {
+      throw metaError("INVALID_PARAMS", "format.wrap は真偽値で指定してください。");
+    }
+    wrap = format.wrap;
+    applied.push("wrap");
+  }
+  var borders: string | undefined;
+  if (format.borders !== undefined) {
+    if (typeof format.borders !== "string" || BORDERS_PRESET_VALUES.indexOf(format.borders) < 0) {
+      throw metaError("INVALID_PARAMS", "format.borders は " + BORDERS_PRESET_VALUES.join("/") + " のいずれかで指定してください。");
+    }
+    borders = format.borders;
+    applied.push("borders");
+  }
+
+  if (applied.length === 0) {
+    throw metaError(
+      "INVALID_PARAMS",
+      "パラメータ 'format' に少なくとも1つの書式指定が必要です。",
+      "numberFormat/bold/italic/fontSize/fontColor/fill/hAlign/vAlign/wrap/borders のいずれかを指定してください。"
+    );
+  }
+
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    const rf = range.getFormat();
+    if (numberFormat !== undefined) {
+      const rows = range.getRowCount();
+      const cols = range.getColumnCount();
+      const grid: string[][] = [];
+      for (let r = 0; r < rows; r++) {
+        const row: string[] = [];
+        for (let c = 0; c < cols; c++) {
+          row.push(numberFormat);
+        }
+        grid.push(row);
+      }
+      range.setNumberFormats(grid);
+    }
+    if (bold !== undefined) {
+      rf.getFont().setBold(bold);
+    }
+    if (italic !== undefined) {
+      rf.getFont().setItalic(italic);
+    }
+    if (fontSize !== undefined) {
+      rf.getFont().setSize(fontSize);
+    }
+    if (fontColor !== undefined) {
+      rf.getFont().setColor(fontColor);
+    }
+    if (fill !== undefined) {
+      if (fill === "none") {
+        rf.getFill().clear();
+      } else {
+        rf.getFill().setColor(fill);
+      }
+    }
+    if (hAlign !== undefined) {
+      rf.setHorizontalAlignment(hAlign as ExcelScript.HorizontalAlignment);
+    }
+    if (vAlign !== undefined) {
+      rf.setVerticalAlignment(vAlign as ExcelScript.VerticalAlignment);
+    }
+    if (wrap !== undefined) {
+      rf.setWrapText(wrap);
+    }
+    if (borders !== undefined) {
+      applyBordersPreset(rf, borders);
+    }
+  }
+
+  return { address: range.getAddress(), applied: applied, dryRun: dryRun };
+}
+
+/** borders プリセットを RangeFormat に適用する。"none" は全罫線を消し、"outline" は外枠のみ、"all" は外枠+内側。 */
+function applyBordersPreset(rf: ExcelScript.RangeFormat, preset: string): void {
+  if (preset === "none") {
+    const allIndexes = BORDER_EDGE_INDEXES.concat(BORDER_INSIDE_INDEXES);
+    for (let i = 0; i < allIndexes.length; i++) {
+      rf.getRangeBorder(allIndexes[i]).setStyle("none");
+    }
+    return;
+  }
+  for (let i = 0; i < BORDER_EDGE_INDEXES.length; i++) {
+    rf.getRangeBorder(BORDER_EDGE_INDEXES[i]).setStyle("continuous");
+  }
+  if (preset === "all") {
+    for (let i = 0; i < BORDER_INSIDE_INDEXES.length; i++) {
+      rf.getRangeBorder(BORDER_INSIDE_INDEXES[i]).setStyle("continuous");
+    }
+  }
+}
+
+/** "A" や "A:F" のような列指定を 0-based の開始・終了列インデックスに変換する。 */
+interface ColumnSpanIndices {
+  startCol0: number;
+  endCol0: number;
+}
+
+function parseColumnsSpec(spec: string): ColumnSpanIndices {
+  const m = /^([A-Za-z]+)(?::([A-Za-z]+))?$/.exec(spec.trim());
+  if (!m) {
+    throw metaError(
+      "INVALID_PARAMS",
+      "パラメータ 'columns' は列指定('A' または 'A:F' 形式)で指定してください: " + spec,
+      "\"columns\": \"A:F\" のように列文字で指定してください。"
+    );
+  }
+  const start = columnLettersToIndex(m[1].toUpperCase());
+  const end = m[2] ? columnLettersToIndex(m[2].toUpperCase()) : start;
+  return { startCol0: Math.min(start, end), endCol0: Math.max(start, end) };
+}
+
+/** 列文字("A", "AA" 等)を 0-based の列インデックスに変換する(columnIndexToLetters の逆変換)。 */
+function columnLettersToIndex(letters: string): number {
+  let result = 0;
+  for (let i = 0; i < letters.length; i++) {
+    const code = letters.charCodeAt(i) - 64; // 'A' -> 1
+    result = result * 26 + code;
+  }
+  return result - 1;
+}
+
+interface AutofitColumnsResult {
+  sheet: string;
+  columns: string | null;
+  dryRun: boolean;
+}
+
+function autofitColumns(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): AutofitColumnsResult {
+  const sheetName = requireString(op, "sheet");
+  const sheet = resolveWorksheet(workbook, sheetName);
+  const columnsParam = (op as { [key: string]: unknown }).columns;
+  if (columnsParam !== undefined && typeof columnsParam !== "string") {
+    throw metaError("INVALID_PARAMS", "パラメータ 'columns' は文字列で指定してください。");
+  }
+
+  const used = sheet.getUsedRange();
+  var startCol0: number;
+  var endCol0: number;
+  var resolvedColumns: string;
+  if (typeof columnsParam === "string" && columnsParam.length > 0) {
+    const span = parseColumnsSpec(columnsParam);
+    startCol0 = span.startCol0;
+    endCol0 = span.endCol0;
+    resolvedColumns = columnsParam;
+  } else if (used) {
+    startCol0 = used.getColumnIndex();
+    endCol0 = startCol0 + used.getColumnCount() - 1;
+    resolvedColumns =
+      startCol0 === endCol0
+        ? columnIndexToLetters(startCol0)
+        : columnIndexToLetters(startCol0) + ":" + columnIndexToLetters(endCol0);
+  } else {
+    // データが無いシートで columns も未指定なら、対象範囲が定まらないため no-op として成功扱いにする
+    // (autofit は破壊的操作ではなく、対象が無いこと自体はエラーにする必要がないと判断)。
+    return { sheet: sheetName, columns: null, dryRun: isDryRun(options) };
+  }
+
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    const rowStart0 = used ? used.getRowIndex() : 0;
+    const rowCount = used ? used.getRowCount() : 1;
+    const range = sheet.getRangeByIndexes(rowStart0, startCol0, rowCount, endCol0 - startCol0 + 1);
+    range.getFormat().autofitColumns();
+  }
+  return { sheet: sheetName, columns: resolvedColumns, dryRun: dryRun };
+}
+
+interface SetColumnWidthResult {
+  sheet: string;
+  columns: string;
+  width: number;
+  dryRun: boolean;
+}
+
+function setColumnWidth(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): SetColumnWidthResult {
+  const sheetName = requireString(op, "sheet");
+  const columnsParam = requireString(op, "columns");
+  const widthParam = (op as { [key: string]: unknown }).width;
+  if (typeof widthParam !== "number" || !isFinite(widthParam) || widthParam < 0) {
+    throw metaError("INVALID_PARAMS", "パラメータ 'width' は0以上の数値で指定してください。");
+  }
+  const sheet = resolveWorksheet(workbook, sheetName);
+  const span = parseColumnsSpec(columnsParam);
+
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    const range = sheet.getRangeByIndexes(0, span.startCol0, 1, span.endCol0 - span.startCol0 + 1);
+    range.getFormat().setColumnWidth(widthParam);
+  }
+  return { sheet: sheetName, columns: columnsParam, width: widthParam, dryRun: dryRun };
+}
+
+interface FreezePanesResult {
+  sheet: string;
+  rows: number | null;
+  columns: number | null;
+  dryRun: boolean;
+}
+
+function freezePanes(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): FreezePanesResult {
+  const sheetName = requireString(op, "sheet");
+  const sheet = resolveWorksheet(workbook, sheetName);
+  const rows = optionalNonNegativeInteger(op, "rows", undefined);
+  const columns = optionalNonNegativeInteger(op, "columns", undefined);
+  if (rows === undefined && columns === undefined) {
+    throw metaError(
+      "INVALID_PARAMS",
+      "'rows' か 'columns' の少なくとも一方を指定してください。",
+      "op に \"rows\": 1 または \"columns\": 1 を指定してください。"
+    );
+  }
+
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    const fp = sheet.getFreezePanes();
+    if (rows !== undefined && columns !== undefined) {
+      fp.freezeAt(sheet.getRangeByIndexes(rows, columns, 1, 1));
+    } else if (rows !== undefined) {
+      fp.freezeRows(rows);
+    } else {
+      fp.freezeColumns(columns as number);
+    }
+  }
+  return {
+    sheet: sheetName,
+    rows: rows === undefined ? null : rows,
+    columns: columns === undefined ? null : columns,
+    dryRun: dryRun,
+  };
+}
+
+var CONDITIONAL_FORMAT_PRESETS = ["colorScale", "dataBar", "cellValue"];
+var CELL_VALUE_OPERATORS = [
+  "between",
+  "equalTo",
+  "greaterThan",
+  "greaterThanOrEqual",
+  "lessThan",
+  "lessThanOrEqual",
+  "notBetween",
+  "notEqualTo",
+];
+
+interface ConditionalFormatResult {
+  address: string;
+  preset: string;
+  dryRun: boolean;
+}
+
+/**
+ * conditionalFormat: docs/SPEC.md の方針どおり、フル仕様(ルールの完全な
+ * カスタマイズ)は再現せず、3プリセットの最小実装のみ提供する。
+ * colorScale/dataBar は Excel既定のグラデーション/データバーをそのまま
+ * 使い(追加設定なし)、cellValue のみ rule(演算子・比較値・任意の塗り色)
+ * を受け取る。
+ */
+function conditionalFormatOp(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): ConditionalFormatResult {
+  const target = requireString(op, "target");
+  const preset = requireEnum(op, "preset", CONDITIONAL_FORMAT_PRESETS);
+  const range = resolveTargetRange(workbook, target);
+
+  interface CellValueRuleInput {
+    operator: string;
+    formula1: string;
+    formula2?: string;
+    fill?: string;
+  }
+  var rule: CellValueRuleInput | undefined;
+  if (preset === "cellValue") {
+    const ruleParam = (op as { [key: string]: unknown }).rule;
+    if (!ruleParam || typeof ruleParam !== "object" || Array.isArray(ruleParam)) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "preset: \"cellValue\" には 'rule' が必須です。",
+        "rule: { \"operator\": \"greaterThan\", \"formula1\": \"50\" } のように指定してください。"
+      );
+    }
+    const r = ruleParam as { [key: string]: unknown };
+    if (typeof r.operator !== "string" || CELL_VALUE_OPERATORS.indexOf(r.operator) < 0) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "rule.operator は " + CELL_VALUE_OPERATORS.join("/") + " のいずれかで指定してください。"
+      );
+    }
+    if (typeof r.formula1 !== "string" || r.formula1.length === 0) {
+      throw metaError("INVALID_PARAMS", "rule.formula1 は必須の文字列です。");
+    }
+    const needsFormula2 = r.operator === "between" || r.operator === "notBetween";
+    if (needsFormula2 && (typeof r.formula2 !== "string" || r.formula2.length === 0)) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "rule.operator が between/notBetween の場合、rule.formula2 も必須です。"
+      );
+    }
+    if (r.fill !== undefined && typeof r.fill !== "string") {
+      throw metaError("INVALID_PARAMS", "rule.fill は文字列(色コード)で指定してください。");
+    }
+    rule = {
+      operator: r.operator,
+      formula1: r.formula1,
+      formula2: typeof r.formula2 === "string" ? r.formula2 : undefined,
+      fill: typeof r.fill === "string" ? r.fill : undefined,
+    };
+  }
+
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    const cf = range.addConditionalFormat(preset as ExcelScript.ConditionalFormatType);
+    if (preset === "cellValue" && rule) {
+      const cellValue = cf.getCellValue();
+      if (!cellValue) {
+        throw metaError("INTERNAL_ERROR", "cellValue 条件付き書式の取得に失敗しました。");
+      }
+      cellValue.setRule({
+        operator: rule.operator as ExcelScript.ConditionalCellValueOperator,
+        formula1: rule.formula1,
+        formula2: rule.formula2,
+      });
+      if (rule.fill) {
+        cellValue.getFormat().getFill().setColor(rule.fill);
+      }
+    } else if (preset === "colorScale") {
+      cf.getColorScale();
+    } else if (preset === "dataBar") {
+      cf.getDataBar();
+    }
+  }
+
+  return { address: range.getAddress(), preset: preset, dryRun: dryRun };
+}
+
+// ---- A. 観察系の残り2命令(docs/SPEC.md 参照)----
+//
+// getLayoutMap/captureRangeImage は観察系(読み取り専用)のため、B〜D群と
+// 異なり dryRun フィールドは持たない(他の A群ハンドラと同じ)。
+
+interface CaptureRangeImageResult {
+  address: string;
+  image: string;
+  maxSize: number | null;
+}
+
+function captureRangeImage(workbook: ExcelScript.Workbook, op: MetaOp): CaptureRangeImageResult {
+  const target = requireString(op, "target");
+  const maxSizeParam = (op as { [key: string]: unknown }).maxSize;
+  var maxSize: number | undefined;
+  if (maxSizeParam !== undefined) {
+    if (typeof maxSizeParam !== "number" || !isFinite(maxSizeParam) || maxSizeParam <= 0) {
+      throw metaError("INVALID_PARAMS", "パラメータ 'maxSize' は正の数値で指定してください。");
+    }
+    maxSize = maxSizeParam;
+  }
+
+  const range = resolveTargetRange(workbook, target);
+  // Range.getImage() による PNG(base64)取得。ローカルのモックは固定文字列を
+  // 返す(brief.md 指示どおり)。実機での見た目・maxSize によるリサイズ挙動の
+  // 検証は T006 のクラウド統合テストに委ねる(report.md に記録)。
+  const image = range.getImage();
+  return { address: range.getAddress(), image: image, maxSize: maxSize === undefined ? null : maxSize };
+}
+
+// getLayoutMap のスキャン上限。非表示行・非表示列・列幅の走査は行/列単位の
+// 呼び出し(MAX_LAYOUT_SCAN_LINES)、塗り・罫線・テキスト方向は
+// Range.getCell() によるセル単位の呼び出し(MAX_LAYOUT_SCAN_CELLS、
+// getSheetSchema の書式スキャンと同じ「上限 + truncated」パターン)。
+var MAX_LAYOUT_SCAN_LINES = 200;
+var MAX_LAYOUT_SCAN_CELLS = 400;
+var MAX_LAYOUT_TEXT_ORIENTATIONS = 50;
+
+interface LayoutMergedArea {
+  address: string;
+  anchorAddress: string;
+  rowCount: number;
+  columnCount: number;
+}
+
+interface LayoutFillRegion {
+  address: string;
+  color: string;
+}
+
+interface LayoutBorderedRegion {
+  address: string;
+}
+
+interface LayoutLineRange {
+  from: number;
+  to: number;
+}
+
+interface LayoutColumnLineRange {
+  from: string;
+  to: string;
+}
+
+interface LayoutTextOrientation {
+  address: string;
+  orientation: number;
+}
+
+interface LayoutColumnWidthsSummary {
+  mode: number;
+  extreme: Array<{ column: string; width: number }>;
+}
+
+interface GetLayoutMapResult {
+  sheet: string;
+  range: string;
+  mergedAreas: LayoutMergedArea[];
+  fillRegions: LayoutFillRegion[];
+  borderedRegions: LayoutBorderedRegion[];
+  hiddenRows: LayoutLineRange[];
+  hiddenColumns: LayoutColumnLineRange[];
+  columnWidths: LayoutColumnWidthsSummary;
+  textOrientations: LayoutTextOrientation[];
+  scannedRows: number;
+  scannedColumns: number;
+  scannedCells: number;
+  truncated: boolean;
+}
+
+/**
+ * getLayoutMap: 「視覚構造の構造化表現」(docs/SPEC.md)。セル単位の羅列では
+ * なく、結合セル・塗り・罫線を領域単位(矩形の連結成分)に要約し、
+ * 非表示行・列や極端な列幅は行/列番号の範囲として返す。トークン効率を
+ * 優先し、AI の観察エスカレーションパス(原則10: getSheetSchema →
+ * getLayoutMap → captureRangeImage)の中間段階として使う想定。
+ */
+function getLayoutMap(workbook: ExcelScript.Workbook, op: MetaOp): GetLayoutMapResult {
+  const sheetName = requireString(op, "sheet");
+  const sheet = resolveWorksheet(workbook, sheetName);
+  const rangeParam = (op as { [key: string]: unknown }).range;
+  if (rangeParam !== undefined && typeof rangeParam !== "string") {
+    throw metaError("INVALID_PARAMS", "パラメータ 'range' は文字列で指定してください。");
+  }
+
+  var scanRange: ExcelScript.Range | undefined;
+  if (typeof rangeParam === "string" && rangeParam.length > 0) {
+    try {
+      scanRange = sheet.getRange(rangeParam);
+    } catch (e) {
+      throw metaError(
+        "INVALID_RANGE",
+        "不正な range です: " + rangeParam,
+        "A1 形式(例 'A1:D20'、シート名の接頭辞は付けない)で指定してください。"
+      );
+    }
+  } else {
+    scanRange = sheet.getUsedRange();
+  }
+
+  if (!scanRange) {
+    return {
+      sheet: sheetName,
+      range: "",
+      mergedAreas: [],
+      fillRegions: [],
+      borderedRegions: [],
+      hiddenRows: [],
+      hiddenColumns: [],
+      columnWidths: { mode: 0, extreme: [] },
+      textOrientations: [],
+      scannedRows: 0,
+      scannedColumns: 0,
+      scannedCells: 0,
+      truncated: false,
+    };
+  }
+
+  const rowIndex0 = scanRange.getRowIndex();
+  const colIndex0 = scanRange.getColumnIndex();
+  const rowCount = scanRange.getRowCount();
+  const colCount = scanRange.getColumnCount();
+  var truncated = false;
+
+  // 結合セル領域: RangeAreas による1回の bulk 呼び出しで取得する(このコード
+  // 自体に走査上限は設けていない)。ただし公式リファレンスには「結合領域が
+  // 512 を超えるとこのメソッドは失敗する」という実機側の上限が明記されて
+  // おり(excelscript.range.yml の getMergedAreas)、その場合は例外が
+  // dispatch() の catch で捕捉され INTERNAL_ERROR として返る(専用のハンドリ
+  // ングはしていない。レビュー Round 1 [nit] 対応: 以前のコメントの
+  // 「上限なし」は不正確だった)。
+
+  const mergedAreas: LayoutMergedArea[] = [];
+  const mergedRangeAreas = scanRange.getMergedAreas();
+  if (mergedRangeAreas) {
+    const areas = mergedRangeAreas.getAreas();
+    for (let i = 0; i < areas.length; i++) {
+      const a = areas[i];
+      mergedAreas.push({
+        address: a.getAddress(),
+        anchorAddress: cellAddress(sheetName, a.getRowIndex(), a.getColumnIndex()),
+        rowCount: a.getRowCount(),
+        columnCount: a.getColumnCount(),
+      });
+    }
+  }
+
+  // 非表示行: 行単位の呼び出し(1行1回)。上限あり。
+  const hiddenRowLines: number[] = [];
+  const rowScanCount = Math.min(rowCount, MAX_LAYOUT_SCAN_LINES);
+  if (rowScanCount < rowCount) {
+    truncated = true;
+  }
+  for (let r = 0; r < rowScanCount; r++) {
+    if (scanRange.getRow(r).getRowHidden()) {
+      hiddenRowLines.push(rowIndex0 + r + 1);
+    }
+  }
+  const hiddenRows = mergeConsecutiveNumbers(hiddenRowLines);
+
+  // 非表示列・列幅: 列単位の呼び出し(1列2回)。上限あり。
+  const hiddenColumnLines: number[] = [];
+  const colWidths: number[] = [];
+  const colScanCount = Math.min(colCount, MAX_LAYOUT_SCAN_LINES);
+  if (colScanCount < colCount) {
+    truncated = true;
+  }
+  for (let c = 0; c < colScanCount; c++) {
+    const colRange = scanRange.getColumn(c);
+    if (colRange.getColumnHidden()) {
+      hiddenColumnLines.push(colIndex0 + c);
+    }
+    colWidths.push(colRange.getFormat().getColumnWidth());
+  }
+  const hiddenColumns = mergeConsecutiveNumbers(hiddenColumnLines).map(function (line) {
+    return { from: columnIndexToLetters(line.from), to: columnIndexToLetters(line.to) };
+  });
+  const columnWidths = summarizeColumnWidths(colWidths, colIndex0);
+
+  // 塗り・罫線・テキスト方向: セル単位の呼び出し(Range.getCell、上限あり)。
+  // 罫線の有無は edgeTop/edgeLeft の2辺のみ確認する簡易判定
+  // (罫線が引かれた領域を「格子状に区切られている」とみなす近似。厳密な
+  // 4辺+内側の完全一致判定はしない。report.md に記録)。
+  const scannedFillGrid: (string | null)[][] = [];
+  const scannedBorderGrid: (string | null)[][] = [];
+  const textOrientations: LayoutTextOrientation[] = [];
+  var scannedCells = 0;
+  var actualScannedRows = 0;
+  for (let r = 0; r < rowCount; r++) {
+    if (scannedCells + colCount > MAX_LAYOUT_SCAN_CELLS) {
+      truncated = true;
+      break;
+    }
+    const fillRow: (string | null)[] = [];
+    const borderRow: (string | null)[] = [];
+    for (let c = 0; c < colCount; c++) {
+      scannedCells++;
+      const cell = scanRange.getCell(r, c);
+      const fmt = cell.getFormat();
+      const fillColor = fmt.getFill().getColor();
+      fillRow.push(fillColor && fillColor.toUpperCase() !== "#FFFFFF" ? fillColor : null);
+      const hasBorder =
+        fmt.getRangeBorder("edgeTop").getStyle() !== "none" || fmt.getRangeBorder("edgeLeft").getStyle() !== "none";
+      borderRow.push(hasBorder ? "border" : null);
+      const orientation = fmt.getTextOrientation();
+      if (orientation !== 0 && textOrientations.length < MAX_LAYOUT_TEXT_ORIENTATIONS) {
+        textOrientations.push({ address: cellAddress(sheetName, rowIndex0 + r, colIndex0 + c), orientation: orientation });
+      }
+    }
+    scannedFillGrid.push(fillRow);
+    scannedBorderGrid.push(borderRow);
+    actualScannedRows = r + 1;
+  }
+  if (actualScannedRows < rowCount) {
+    truncated = true;
+  }
+
+  const fillRegions: LayoutFillRegion[] = mergeRegions(actualScannedRows, colCount, function (r, c) {
+    return scannedFillGrid[r][c];
+  }).map(function (m) {
+    return { address: regionAddress(sheetName, rowIndex0, colIndex0, m), color: m.key };
+  });
+
+  const borderedRegions: LayoutBorderedRegion[] = mergeRegions(actualScannedRows, colCount, function (r, c) {
+    return scannedBorderGrid[r][c];
+  }).map(function (m) {
+    return { address: regionAddress(sheetName, rowIndex0, colIndex0, m) };
+  });
+
+  return {
+    sheet: sheetName,
+    range: scanRange.getAddress(),
+    mergedAreas: mergedAreas,
+    fillRegions: fillRegions,
+    borderedRegions: borderedRegions,
+    hiddenRows: hiddenRows,
+    hiddenColumns: hiddenColumns,
+    columnWidths: columnWidths,
+    textOrientations: textOrientations,
+    scannedRows: actualScannedRows,
+    scannedColumns: colCount,
+    scannedCells: scannedCells,
+    truncated: truncated,
+  };
+}
+
+/** 昇順の整数配列を、連続する数の範囲(from-to)にまとめる。 */
+function mergeConsecutiveNumbers(nums: number[]): LayoutLineRange[] {
+  const result: LayoutLineRange[] = [];
+  for (let i = 0; i < nums.length; i++) {
+    if (i > 0 && nums[i] === nums[i - 1] + 1) {
+      result[result.length - 1].to = nums[i];
+    } else {
+      result.push({ from: nums[i], to: nums[i] });
+    }
+  }
+  return result;
+}
+
+/**
+ * 列幅の一覧から最頻値(mode)を求め、mode の2倍を超える/半分未満の列を
+ * 「極端な列幅」として報告する(方眼紙のような均一な狭幅列の検出にも、
+ * 逆に一部だけ極端に広い/狭い列の検出にも使える単純なヒューリスティック)。
+ */
+function summarizeColumnWidths(widths: number[], colIndex0: number): LayoutColumnWidthsSummary {
+  if (widths.length === 0) {
+    return { mode: 0, extreme: [] };
+  }
+  const counts: { [width: string]: number } = {};
+  for (let i = 0; i < widths.length; i++) {
+    const key = String(widths[i]);
+    counts[key] = (counts[key] || 0) + 1;
+  }
+  var mode = widths[0];
+  var modeCount = 0;
+  for (const key in counts) {
+    if (counts[key] > modeCount) {
+      modeCount = counts[key];
+      mode = Number(key);
+    }
+  }
+  const extreme: Array<{ column: string; width: number }> = [];
+  if (mode > 0) {
+    for (let i = 0; i < widths.length; i++) {
+      const w = widths[i];
+      if (w > mode * 2 || w < mode * 0.5) {
+        extreme.push({ column: columnIndexToLetters(colIndex0 + i), width: w });
+      }
+    }
+  }
+  return { mode: mode, extreme: extreme };
+}
+
+interface MergedRegion {
+  rowStart: number;
+  rowEnd: number;
+  colStart: number;
+  colEnd: number;
+  key: string;
+}
+
+/**
+ * rowCount x colCount の格子を keyAt(r, c) の戻り値(null は「対象外」)で
+ * 走査し、同じ key を持つ矩形の連結成分(横方向のラン→縦方向に同じ幅・同じ
+ * key のランが連続していればまとめる)を検出する。getLayoutMap の
+ * 「セル単位の羅列ではなく領域単位の要約」を実現する共通アルゴリズム。
+ * 斜めや L字型のつながりまでは1領域にまとめない(矩形の集まりとして
+ * 報告する。厳密な連結成分検出ではない、という単純化)。
+ */
+function mergeRegions(rowCount: number, colCount: number, keyAt: (row: number, col: number) => string | null): MergedRegion[] {
+  interface ActiveRegion {
+    rowStart: number;
+    rowEnd: number;
+    colStart: number;
+    colEnd: number;
+    key: string;
+  }
+  const finished: MergedRegion[] = [];
+  var active: ActiveRegion[] = [];
+
+  for (let r = 0; r < rowCount; r++) {
+    const runs: Array<{ colStart: number; colEnd: number; key: string }> = [];
+    let c = 0;
+    while (c < colCount) {
+      const key = keyAt(r, c);
+      if (key === null) {
+        c++;
+        continue;
+      }
+      let end = c;
+      while (end + 1 < colCount && keyAt(r, end + 1) === key) {
+        end++;
+      }
+      runs.push({ colStart: c, colEnd: end, key: key });
+      c = end + 1;
+    }
+
+    const matched: boolean[] = active.map(function () {
+      return false;
+    });
+    const nextActive: ActiveRegion[] = [];
+    for (let i = 0; i < runs.length; i++) {
+      const run = runs[i];
+      var didMatch = false;
+      for (let j = 0; j < active.length; j++) {
+        if (
+          !matched[j] &&
+          active[j].colStart === run.colStart &&
+          active[j].colEnd === run.colEnd &&
+          active[j].key === run.key &&
+          active[j].rowEnd === r - 1
+        ) {
+          active[j].rowEnd = r;
+          matched[j] = true;
+          nextActive.push(active[j]);
+          didMatch = true;
+          break;
+        }
+      }
+      if (!didMatch) {
+        nextActive.push({ rowStart: r, rowEnd: r, colStart: run.colStart, colEnd: run.colEnd, key: run.key });
+      }
+    }
+    for (let j = 0; j < active.length; j++) {
+      if (!matched[j]) {
+        finished.push(active[j]);
+      }
+    }
+    active = nextActive;
+  }
+  for (let i = 0; i < active.length; i++) {
+    finished.push(active[i]);
+  }
+  return finished;
+}
+
+/** 領域(相対座標の MergedRegion)を、シート上の絶対アドレス文字列に変換する。 */
+function regionAddress(sheetName: string, rowIndex0: number, colIndex0: number, m: MergedRegion): string {
+  const start = cellAddress(sheetName, rowIndex0 + m.rowStart, colIndex0 + m.colStart);
+  if (m.rowStart === m.rowEnd && m.colStart === m.colEnd) {
+    return start;
+  }
+  const endAddr = columnIndexToLetters(colIndex0 + m.colEnd) + (rowIndex0 + m.rowEnd + 1);
+  return start + ":" + endAddr;
+}
+
 // ---- F. メタハンドラ(docs/SPEC.md 参照)----
 
 interface AssertResult {
@@ -1712,6 +2830,31 @@ function optionalPositiveInteger(op: MetaOp, name: string, defaultValue: number)
   }
   if (typeof v !== "number" || !isFinite(v) || v <= 0 || Math.floor(v) !== v) {
     throw metaError("INVALID_PARAMS", "パラメータ '" + name + "' は正の整数で指定してください。");
+  }
+  return v;
+}
+
+/** 必須の正の整数パラメータ。C群の at/count(insertRows 等)のように既定値に倒せない場面で使う。 */
+function requirePositiveInteger(op: MetaOp, name: string): number {
+  const v = (op as { [key: string]: unknown })[name];
+  if (typeof v !== "number" || !isFinite(v) || v <= 0 || Math.floor(v) !== v) {
+    throw metaError(
+      "INVALID_PARAMS",
+      "パラメータ '" + name + "' は正の整数で指定してください。",
+      "op に \"" + name + "\": 1 のように指定してください。"
+    );
+  }
+  return v;
+}
+
+/** 任意の0以上の整数パラメータ。省略時は defaultValue(undefined も可)。addSheet の position / freezePanes の rows・columns で使う。 */
+function optionalNonNegativeInteger(op: MetaOp, name: string, defaultValue: number | undefined): number | undefined {
+  const v = (op as { [key: string]: unknown })[name];
+  if (v === undefined) {
+    return defaultValue;
+  }
+  if (typeof v !== "number" || !isFinite(v) || v < 0 || Math.floor(v) !== v) {
+    throw metaError("INVALID_PARAMS", "パラメータ '" + name + "' は0以上の整数で指定してください。");
   }
   return v;
 }
