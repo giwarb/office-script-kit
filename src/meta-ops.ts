@@ -170,6 +170,17 @@ function dispatch(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptio
       return freezePanes(workbook, op, options);
     case "conditionalFormat":
       return conditionalFormatOp(workbook, op, options);
+    // E. 集計・応用系(docs/SPEC.md 参照)。
+    case "sortRange":
+      return sortRangeOp(workbook, op, options);
+    case "sortTable":
+      return sortTableOp(workbook, op, options);
+    case "filterTable":
+      return filterTableOp(workbook, op, options);
+    case "clearFilters":
+      return clearFiltersOp(workbook, op, options);
+    case "addChart":
+      return addChartOp(workbook, op, options);
     // A. 観察系の残り(docs/SPEC.md 参照)。
     case "getLayoutMap":
       return getLayoutMap(workbook, op);
@@ -2241,6 +2252,427 @@ function conditionalFormatOp(workbook: ExcelScript.Workbook, op: MetaOp, options
   }
 
   return { address: range.getAddress(), preset: preset, dryRun: dryRun };
+}
+
+// ---- E. 集計・応用系ハンドラ(docs/SPEC.md 参照)----
+//
+// 設計判断(詳細は report.md に記録):
+//   - sortRange.keys[].column: 対象範囲内の1-based列番号(number)。target が
+//     ヘッダの有無を問わない任意のレンジであるため、insertRows/insertColumns
+//     の at や parseColumnsSpec と同じ「1-based の位置指定」の流儀に揃えた。
+//   - sortTable.keys[].column / filterTable.column: ヘッダ名(string)。
+//     テーブルは原則ヘッダを持つ構造化データであり、fillFormulaColumn の
+//     headerName と同じ流儀に揃えた。
+//   - filterTable.criteria の {operator, value} は実在の FilterOperator
+//     (and/or。2つの criterion 文字列を結合するだけの演算子であり、比較演算
+//     子ではない)にはマップできないため、本プロジェクト独自の比較演算子語彙
+//     (FILTER_OPERATORS)を定義し、Filter.applyCustomFilter() が受け取る
+//     「比較演算子+比較値」の criterion 文字列(例 ">50"、"*text*")に変換
+//     して渡す(buildCustomFilterCriterion)。対応外の operator は
+//     INVALID_PARAMS + hint。
+//   - addChart.chartType の "line"/"bar"/"pie"/"scatter" は実在の
+//     ExcelScript.ChartType のメンバ名と1:1ではないため、CHART_TYPE_MAP で
+//     変換する。"bar" は横棒の "barClustered" ではなく、一般的な「bar chart」
+//     の語感(縦棒)に合わせて "columnClustered" に対応させた。
+
+/** keys 配列(空でない配列であること)の共通検証。sortRange/sortTable で共有する。 */
+function requireKeysArray(op: MetaOp): Array<{ [key: string]: unknown }> {
+  const raw = (op as { [key: string]: unknown }).keys;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw metaError(
+      "INVALID_PARAMS",
+      "パラメータ 'keys' は空でない配列で指定してください。",
+      "\"keys\": [{ \"column\": 1, \"ascending\": true }] のように指定してください。"
+    );
+  }
+  return raw as Array<{ [key: string]: unknown }>;
+}
+
+/** keys[i].ascending の共通検証(column は呼び出し元で型ごとに検証する)。 */
+function requireKeyAscending(key: { [k: string]: unknown }, index: number): boolean {
+  if (typeof key.ascending !== "boolean") {
+    throw metaError(
+      "INVALID_PARAMS",
+      "keys[" + index + "].ascending は真偽値で指定してください。",
+      "\"ascending\": true または false を指定してください。"
+    );
+  }
+  return key.ascending;
+}
+
+interface SortRangeKey {
+  column: number;
+  ascending: boolean;
+}
+
+interface SortRangeResult {
+  address: string;
+  keys: SortRangeKey[];
+  dryRun: boolean;
+}
+
+function sortRangeOp(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): SortRangeResult {
+  const target = requireString(op, "target");
+  const rawKeys = requireKeysArray(op);
+  const range = resolveTargetRange(workbook, target);
+  const colCount = range.getColumnCount();
+
+  const keys: SortRangeKey[] = rawKeys.map(function (k, i) {
+    if (!k || typeof k !== "object") {
+      throw metaError("INVALID_PARAMS", "keys[" + i + "] はオブジェクトで指定してください。");
+    }
+    const kk = k as { [key: string]: unknown };
+    if (typeof kk.column !== "number" || !isFinite(kk.column) || kk.column <= 0 || Math.floor(kk.column) !== kk.column) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "keys[" + i + "].column は1以上の整数(対象範囲内の1-based列番号)で指定してください。",
+        "sortRange の column は target の左端からの1-based列番号です。"
+      );
+    }
+    if (kk.column > colCount) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "keys[" + i + "].column(" + kk.column + ")が対象範囲の列数(" + colCount + ")を超えています。"
+      );
+    }
+    return { column: kk.column as number, ascending: requireKeyAscending(kk, i) };
+  });
+
+  const fields: ExcelScript.SortField[] = keys.map(function (k) {
+    return { key: k.column - 1, ascending: k.ascending };
+  });
+
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    range.getSort().apply(fields);
+  }
+  return { address: range.getAddress(), keys: keys, dryRun: dryRun };
+}
+
+interface SortTableKey {
+  column: string;
+  ascending: boolean;
+}
+
+interface SortTableResult {
+  table: string;
+  keys: SortTableKey[];
+  dryRun: boolean;
+}
+
+function sortTableOp(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): SortTableResult {
+  const tableName = requireString(op, "table");
+  const rawKeys = requireKeysArray(op);
+  const found = findTable(workbook, tableName);
+  if (!found) {
+    throw metaError(
+      "TABLE_NOT_FOUND",
+      "テーブル '" + tableName + "' が見つかりません。",
+      "getWorkbookInfo でテーブル一覧を確認してください。"
+    );
+  }
+
+  var headerValues: ExcelScript.CellValue[];
+  try {
+    headerValues = found.table.getHeaderRowRange().getValues()[0];
+  } catch (e) {
+    throw metaError(
+      "INVALID_PARAMS",
+      "テーブル '" + tableName + "' はヘッダを持たないため、column(ヘッダ名)で列を特定できません。",
+      "テーブルにヘッダ行がある場合のみ sortTable を使えます。"
+    );
+  }
+
+  const keys: SortTableKey[] = rawKeys.map(function (k, i) {
+    if (!k || typeof k !== "object") {
+      throw metaError("INVALID_PARAMS", "keys[" + i + "] はオブジェクトで指定してください。");
+    }
+    const kk = k as { [key: string]: unknown };
+    if (typeof kk.column !== "string" || kk.column.length === 0) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "keys[" + i + "].column は空でない文字列(ヘッダ名)で指定してください。",
+        "sortTable の column はテーブルのヘッダ名です。"
+      );
+    }
+    return { column: kk.column, ascending: requireKeyAscending(kk, i) };
+  });
+
+  const fields: ExcelScript.SortField[] = keys.map(function (k) {
+    const offset = findHeaderColumnOffset(headerValues, k.column);
+    if (offset < 0) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "テーブル '" + tableName + "' に列 '" + k.column + "' が見つかりません。",
+        "sampleRows でテーブルの列名を確認してください。"
+      );
+    }
+    return { key: offset, ascending: k.ascending };
+  });
+
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    found.table.getSort().apply(fields);
+  }
+  return { table: tableName, keys: keys, dryRun: dryRun };
+}
+
+// filterTable.criteria の {operator, value} 用の独自演算子語彙。実在の
+// FilterOperator(and/or)は2つの criterion 文字列を結合する演算子であり、
+// 比較演算子ではないため、ここでの operator とは別物(前掲コメント参照)。
+var FILTER_OPERATORS = [
+  "equals",
+  "notEquals",
+  "greaterThan",
+  "greaterThanOrEqual",
+  "lessThan",
+  "lessThanOrEqual",
+  "contains",
+  "beginsWith",
+  "endsWith",
+];
+
+/** FILTER_OPERATORS の1つ + 比較値から、Filter.applyCustomFilter() 用の criterion 文字列を組み立てる。 */
+/**
+ * Excel のカスタムオートフィルタ criterion 構文で `*`/`?` はワイルドカードとして
+ * 解釈される。value 自体にこれらの文字が含まれる場合(型番・注記等)に
+ * リテラルとして扱わせるには `~` によるチルダエスケープが必要(`~*`/`~?`、
+ * エスケープ文字自身は `~~`)。equals/notEquals/contains/beginsWith/endsWith は
+ * 最終的な criterion にワイルドカード構文の文脈で value を埋め込むため、
+ * 埋め込み前にエスケープする(T006 レビュー Round 1 [must] 対応。
+ * 詳細な再現手順・修正方針は report.md 参照)。
+ *
+ * 順序が重要: 先に `~`→`~~` を変換しないと、後から追加したエスケープ用の
+ * `~` 自体が誤って再エスケープされてしまう。
+ */
+function escapeFilterCriterionValue(value: string): string {
+  return value.replace(/~/g, "~~").replace(/\*/g, "~*").replace(/\?/g, "~?");
+}
+
+function buildCustomFilterCriterion(operator: string, value: string): string {
+  switch (operator) {
+    case "equals":
+      return "=" + escapeFilterCriterionValue(value);
+    case "notEquals":
+      return "<>" + escapeFilterCriterionValue(value);
+    case "greaterThan":
+      // 比較演算子(>/>=/</<=)は Excel のカスタムオートフィルタ構文上
+      // ワイルドカードを解釈しないため、エスケープ不要(数値・文字列の
+      // 単純比較のみ)。
+      return ">" + value;
+    case "greaterThanOrEqual":
+      return ">=" + value;
+    case "lessThan":
+      return "<" + value;
+    case "lessThanOrEqual":
+      return "<=" + value;
+    case "contains":
+      return "*" + escapeFilterCriterionValue(value) + "*";
+    case "beginsWith":
+      return escapeFilterCriterionValue(value) + "*";
+    case "endsWith":
+      return "*" + escapeFilterCriterionValue(value);
+    default:
+      // requireEnum 相当の検証を呼び出し元で済ませているため到達しない防御的分岐。
+      throw metaError("INVALID_PARAMS", "未対応の operator です: " + operator);
+  }
+}
+
+interface FilterTableResult {
+  table: string;
+  column: string;
+  mode: "values" | "custom";
+  criteria: string[] | { criterion: string };
+  dryRun: boolean;
+}
+
+function filterTableOp(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): FilterTableResult {
+  const tableName = requireString(op, "table");
+  const columnName = requireString(op, "column");
+  const found = findTable(workbook, tableName);
+  if (!found) {
+    throw metaError(
+      "TABLE_NOT_FOUND",
+      "テーブル '" + tableName + "' が見つかりません。",
+      "getWorkbookInfo でテーブル一覧を確認してください。"
+    );
+  }
+  const column = found.table.getColumn(columnName);
+  if (!column) {
+    throw metaError(
+      "INVALID_PARAMS",
+      "テーブル '" + tableName + "' に列 '" + columnName + "' が見つかりません。",
+      "sampleRows でテーブルの列名を確認してください。"
+    );
+  }
+
+  const criteriaParam = (op as { [key: string]: unknown }).criteria;
+  var mode: "values" | "custom";
+  var values: string[] = [];
+  var criterion = "";
+  if (Array.isArray(criteriaParam)) {
+    if (criteriaParam.length === 0) {
+      throw metaError("INVALID_PARAMS", "パラメータ 'criteria' の配列は空にできません。");
+    }
+    values = criteriaParam.map(function (v, i) {
+      if (typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") {
+        throw metaError("INVALID_PARAMS", "criteria[" + i + "] は文字列/数値/真偽値のいずれかで指定してください。");
+      }
+      return String(v);
+    });
+    mode = "values";
+  } else if (criteriaParam && typeof criteriaParam === "object") {
+    const c = criteriaParam as { [key: string]: unknown };
+    if (typeof c.operator !== "string" || FILTER_OPERATORS.indexOf(c.operator) < 0) {
+      throw metaError(
+        "INVALID_PARAMS",
+        "criteria.operator は " + FILTER_OPERATORS.join("/") + " のいずれかで指定してください。",
+        "対応外の operator です。値の配列指定(criteria: [...])も使えます。"
+      );
+    }
+    if (c.value === undefined || (typeof c.value !== "string" && typeof c.value !== "number" && typeof c.value !== "boolean")) {
+      throw metaError("INVALID_PARAMS", "criteria.value は文字列/数値/真偽値で指定してください。");
+    }
+    criterion = buildCustomFilterCriterion(c.operator, String(c.value));
+    mode = "custom";
+  } else {
+    throw metaError(
+      "INVALID_PARAMS",
+      "パラメータ 'criteria' は値の配列、または { operator, value } オブジェクトで指定してください。",
+      "criteria: [\"A\", \"B\"] または criteria: { \"operator\": \"greaterThan\", \"value\": 50 } のように指定してください。"
+    );
+  }
+
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    const filter = column.getFilter();
+    if (mode === "values") {
+      filter.applyValuesFilter(values);
+    } else {
+      filter.applyCustomFilter(criterion);
+    }
+  }
+
+  return {
+    table: tableName,
+    column: columnName,
+    mode: mode,
+    criteria: mode === "values" ? values : { criterion: criterion },
+    dryRun: dryRun,
+  };
+}
+
+interface ClearFiltersResult {
+  table: string;
+  dryRun: boolean;
+}
+
+function clearFiltersOp(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): ClearFiltersResult {
+  const tableName = requireString(op, "table");
+  const found = findTable(workbook, tableName);
+  if (!found) {
+    throw metaError(
+      "TABLE_NOT_FOUND",
+      "テーブル '" + tableName + "' が見つかりません。",
+      "getWorkbookInfo でテーブル一覧を確認してください。"
+    );
+  }
+  const dryRun = isDryRun(options);
+  if (!dryRun) {
+    found.table.clearFilters();
+  }
+  return { table: tableName, dryRun: dryRun };
+}
+
+// addChart.chartType の独自語彙 → 実在の ExcelScript.ChartType の対応表
+// (理由は report.md 参照)。
+var CHART_TYPES = ["line", "bar", "pie", "scatter"];
+var CHART_TYPE_MAP: { [key: string]: ExcelScript.ChartType } = {
+  line: "line",
+  bar: "columnClustered",
+  pie: "pie",
+  scatter: "xyscatter",
+};
+
+interface AddChartResult {
+  sheet: string;
+  name: string | null;
+  chartType: string;
+  sourceRange: string;
+  title: string | null;
+  position: string | null;
+  dryRun: boolean;
+}
+
+function addChartOp(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): AddChartResult {
+  const sheetName = requireString(op, "sheet");
+  const sourceRangeParam = requireString(op, "sourceRange");
+  const chartTypeParam = requireEnum(op, "chartType", CHART_TYPES);
+  const sheet = resolveWorksheet(workbook, sheetName);
+
+  var sourceRange: ExcelScript.Range;
+  try {
+    sourceRange = sheet.getRange(sourceRangeParam);
+  } catch (e) {
+    throw metaError(
+      "INVALID_RANGE",
+      "不正な sourceRange です: " + sourceRangeParam,
+      "A1 形式(例 'A1:C10'、シート名の接頭辞は付けない)で指定してください。"
+    );
+  }
+
+  const titleParam = (op as { [key: string]: unknown }).title;
+  if (titleParam !== undefined && typeof titleParam !== "string") {
+    throw metaError("INVALID_PARAMS", "パラメータ 'title' は文字列で指定してください。");
+  }
+  const positionParam = (op as { [key: string]: unknown }).position;
+  if (positionParam !== undefined && typeof positionParam !== "string") {
+    throw metaError("INVALID_PARAMS", "パラメータ 'position' は文字列で指定してください。");
+  }
+  var positionRange: ExcelScript.Range | undefined;
+  if (typeof positionParam === "string" && positionParam.length > 0) {
+    try {
+      positionRange = sheet.getRange(positionParam);
+    } catch (e) {
+      throw metaError(
+        "INVALID_RANGE",
+        "不正な position です: " + positionParam,
+        "配置先のアンカーセルを A1 形式(例 'F1'、シート名の接頭辞は付けない)で指定してください。"
+      );
+    }
+  }
+
+  const dryRun = isDryRun(options);
+  if (dryRun) {
+    return {
+      sheet: sheetName,
+      name: null,
+      chartType: chartTypeParam,
+      sourceRange: sourceRange.getAddress(),
+      title: typeof titleParam === "string" ? titleParam : null,
+      position: typeof positionParam === "string" ? positionParam : null,
+      dryRun: true,
+    };
+  }
+
+  const chart = sheet.addChart(CHART_TYPE_MAP[chartTypeParam], sourceRange);
+  if (typeof titleParam === "string") {
+    chart.getTitle().setText(titleParam);
+    chart.getTitle().setVisible(true);
+  }
+  if (positionRange) {
+    chart.setPosition(positionRange);
+  }
+
+  return {
+    sheet: sheetName,
+    name: chart.getName(),
+    chartType: chartTypeParam,
+    sourceRange: sourceRange.getAddress(),
+    title: typeof titleParam === "string" ? titleParam : null,
+    position: typeof positionParam === "string" ? positionParam : null,
+    dryRun: false,
+  };
 }
 
 // ---- A. 観察系の残り2命令(docs/SPEC.md 参照)----

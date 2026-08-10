@@ -149,10 +149,55 @@ A1 形式のアドレス解決(`sheet.getRange(address)`)は以下をサポー�
   `setColumnWidth` / `freezePanes` / `conditionalFormat`、A群の残り2命令 —
   `getLayoutMap` / `captureRangeImage`。破壊的操作(`deleteSheet` /
   `deleteRows` / `deleteColumns`)の confirm 必須、C・D群書き込みの dryRun
-  対応も横断的に実装。これで v0.1 の命令カタログは E群(集計・応用)を
-  残すのみになった
-- 未実装(以降のタスク): E群(集計・応用系) — `sortRange` / `sortTable` /
-  `filterTable` / `clearFilters` / `addChart`
+  対応も横断的に実装
+- T006: E群(集計・応用系)5命令 — `sortRange` / `sortTable` /
+  `filterTable` / `clearFilters` / `addChart`。これで v0.1 の命令カタログ
+  (A〜F群)は全命令実装済みになった。設計判断(`keys.column`/`column` の
+  型、`filterTable.criteria` の独自演算子語彙、`addChart.chartType` の対応
+  表など)は `tasks/T006-analyze-ops/report.md` 参照
+
+### E群(集計・応用系)モックの実装範囲とトレードオフ(T006)
+
+- **sortRange/sortTable のソート**: `MockWorksheet._sortRows()` が実際に
+  行を並べ替える(フェイクではない)。**値と数式は行単位で一緒に移動する**
+  が、**セル書式(フォント色・塗り・罫線・数値書式・配置・折り返し・
+  テキスト方向)は移動しない**、という割り切りを実装した(brief.md で許容
+  されているトレードオフ)。理由: 書式はセルアドレスをキーにした Map で
+  保持されており、行の並べ替えに追従させるには結合セル領域のシフトと同様
+  の「行単位で全書式 Map を一括シフトする」処理が必要になり、実装コストが
+  大きい割に、AI が観察する主対象(`readRange` の values/formulas)には
+  影響しないため優先度を下げた
+  - 比較ロジックは簡易実装: 数値は数値比較、それ以外は文字列比較(真偽値
+    は "TRUE"/"FALSE" として比較)。空文字列("" = ブランク)は昇順・降順を
+    問わず常に末尾(実際の Excel の挙動を再現)。ロケール依存の照合順序や
+    フリガナ・アイコン・色によるソートは非対応
+  - `sortTable` はテーブルのデータ本体範囲のみを並べ替える(ヘッダ行・
+    集計行は対象外)。ソート後、対象テーブルに有効な列フィルタがあれば
+    `_recomputeFilterVisibility()` で可視状態を再計算する(行の物理的な
+    並べ替えに追従して非表示状態が破綻しないようにするため)
+- **filterTable/clearFilters のフィルタ**: `MockFilter`/`MockTable` が
+  実際にテーブルのデータ行を評価し、条件を満たさない行を
+  `Range.getRowHidden()`/`setRowHidden()` と同じ非表示状態(行単位)に
+  する(「フィルタをかけた」という状態を記録するだけの実装ではない)。
+  複数列にフィルタがある場合は全条件の AND(実際の AutoFilter と同様)
+  - `values` フィルタ(`applyValuesFilter`)は文字列の完全一致
+  - `custom` フィルタ(`applyCustomFilter`)の criterion 文字列
+    (`">50"`、`"*text*"` 等)は `matchesCriterion()`(tests/mock/excel-mock.ts)
+    が解釈する簡易パーサ。先頭の比較演算子(`>=`/`<=`/`<>`/`>`/`<`/`=`、
+    省略時は `=`)を取り除いた残りをワイルドカード(`*`/`?`)付き文字列と
+    数値のどちらとして扱うか自動判定する。**実際の Excel の AutoFilter
+    構文を完全に再現するものではなく**、`src/meta-ops.ts` の
+    `buildCustomFilterCriterion()` が生成する形式(独自の比較演算子語彙
+    `FILTER_OPERATORS` から変換される文字列)を正しく解釈できれば十分、
+    という割り切り
+  - 行の非表示状態はシート単位で共有(`MockWorksheet.hiddenRows`)している
+    ため、フィルタ適用前に別の理由(手動非表示など)で非表示になっていた
+    行がある場合、フィルタの再計算(適用・解除どちらも)で意図せず表示
+    状態が上書きされる可能性がある(テーブルのデータ行の範囲内に限られる
+    ため実害は小さいと判断し、網羅的な対応はしていない)
+- **addChart**: `MockChart` は実際の描画は行わず、種類・タイトル・位置・
+  ソースレンジのアドレスを保持するだけの状態オブジェクト。グラフの見た目
+  (系列の色・軸・凡例等)の検証はできない
 
 ## テストの追加方法
 

@@ -132,6 +132,132 @@ declare namespace ExcelScript {
     operator: ConditionalCellValueOperator;
   }
 
+  /**
+   * ソート条件1件を表す(公式リファレンス excelscript.sortfield.yml)。
+   * 実在の SortField は他に color/dataOption/icon/sortOn/subField も持つが、
+   * 本プロジェクトの sortRange/sortTable は列指定+昇順降順のみのシンプルな
+   * ソートしか提供しないため、その2メンバのみ宣言している(未使用メンバは
+   * 他の入力オブジェクト型と同じ方針で宣言を省略。ConditionalCellValueRule
+   * 等と同様)。
+   */
+  interface SortField {
+    key: number;
+    ascending?: boolean;
+  }
+
+  /**
+   * Filter.applyCustomFilter() の第3引数(2つの criterion 文字列を
+   * 結合する演算子。公式リファレンス excelscript.filteroperator.yml、
+   * 全メンバ実在)。本プロジェクトの filterTable は単一 criterion のみ
+   * 生成するため実際には渡さないが、関数シグネチャの型としては必要。
+   */
+  type FilterOperator = "and" | "or";
+
+  /**
+   * FilterDatetime.specificity が取る値(公式リファレンス
+   * excelscript.filterdatetimespecificity.yml、全メンバ実在)。
+   * 本プロジェクトは日付フィルタ(FilterDatetime)自体を使わないが、
+   * Filter.applyValuesFilter() のシグネチャに含まれるため型として宣言する。
+   */
+  type FilterDatetimeSpecificity = "day" | "hour" | "minute" | "month" | "second" | "year";
+
+  /**
+   * Filter.applyValuesFilter() が受け取れる日付フィルタ条件
+   * (公式リファレンス excelscript.filterdatetime.yml 実在)。本プロジェクトの
+   * filterTable は文字列の values 配列のみサポートし、この型のインスタンスは
+   * 生成しない(シグネチャ上宣言するのみ)。
+   */
+  interface FilterDatetime {
+    date: string;
+    specificity: FilterDatetimeSpecificity;
+  }
+
+  /**
+   * Worksheet.addChart() が受け取るグラフの種類(公式リファレンス
+   * excelscript.charttype.yml)。"invalid" はエラー状態を表すメンバであり、
+   * ConditionalCellValueOperator と同じ理由で宣言から除外している。
+   * addChart の chartType パラメータ("line"/"bar"/"pie"/"scatter")は
+   * この実在メンバへの独自の対応表(CHART_TYPE_MAP、src/meta-ops.ts)を
+   * 経由するため、ここでは実在する全メンバを宣言しておく。
+   */
+  type ChartType =
+    | "area"
+    | "areaStacked"
+    | "areaStacked100"
+    | "barClustered"
+    | "barOfPie"
+    | "barStacked"
+    | "barStacked100"
+    | "boxwhisker"
+    | "bubble"
+    | "bubble3DEffect"
+    | "columnClustered"
+    | "columnStacked"
+    | "columnStacked100"
+    | "coneBarClustered"
+    | "coneBarStacked"
+    | "coneBarStacked100"
+    | "coneCol"
+    | "coneColClustered"
+    | "coneColStacked"
+    | "coneColStacked100"
+    | "cylinderBarClustered"
+    | "cylinderBarStacked"
+    | "cylinderBarStacked100"
+    | "cylinderCol"
+    | "cylinderColClustered"
+    | "cylinderColStacked"
+    | "cylinderColStacked100"
+    | "doughnut"
+    | "doughnutExploded"
+    | "funnel"
+    | "histogram"
+    | "line"
+    | "lineMarkers"
+    | "lineMarkersStacked"
+    | "lineMarkersStacked100"
+    | "lineStacked"
+    | "lineStacked100"
+    | "pareto"
+    | "pie"
+    | "pieExploded"
+    | "pieOfPie"
+    | "pyramidBarClustered"
+    | "pyramidBarStacked"
+    | "pyramidBarStacked100"
+    | "pyramidCol"
+    | "pyramidColClustered"
+    | "pyramidColStacked"
+    | "pyramidColStacked100"
+    | "radar"
+    | "radarFilled"
+    | "radarMarkers"
+    | "regionMap"
+    | "stockHLC"
+    | "stockOHLC"
+    | "stockVHLC"
+    | "stockVOHLC"
+    | "sunburst"
+    | "surface"
+    | "surfaceTopView"
+    | "surfaceTopViewWireframe"
+    | "surfaceWireframe"
+    | "treemap"
+    | "waterfall"
+    | "xyscatter"
+    | "xyscatterLines"
+    | "xyscatterLinesNoMarkers"
+    | "xyscatterSmooth"
+    | "xyscatterSmoothNoMarkers";
+
+  /**
+   * Worksheet.addChart() / Chart.setData() が受け取る、系列を行/列どちらから
+   * 取るかの指定(公式リファレンス excelscript.chartseriesby.yml、全メンバ
+   * 実在)。本プロジェクトの addChart は常に省略(Excel既定の "auto" 相当)
+   * するため実際には渡さないが、関数シグネチャの型としては必要。
+   */
+  type ChartSeriesBy = "auto" | "columns" | "rows";
+
   interface Workbook {
     /** ブック内の全ワークシートを取得する。 */
     getWorksheets(): Worksheet[];
@@ -199,6 +325,14 @@ declare namespace ExcelScript {
     getRangeByIndexes(startRow: number, startColumn: number, rowCount: number, columnCount: number): Range;
     /** ウィンドウ枠の固定(フリーズペイン)を操作するオブジェクトを取得する。 */
     getFreezePanes(): WorksheetFreezePanes;
+    /**
+     * 新しいグラフを作成する(公式リファレンス excelscript.worksheet.yml の
+     * addChart 参照)。seriesBy は本プロジェクトでは未使用(省略時は Excel
+     * 既定の "auto" 相当)。
+     */
+    addChart(type: ChartType, sourceData: Range, seriesBy?: ChartSeriesBy): Chart;
+    /** このシートに属するグラフ一覧を取得する(addChart のテスト検証用にも使う)。 */
+    getCharts(): Chart[];
   }
 
   /**
@@ -216,6 +350,38 @@ declare namespace ExcelScript {
     getLocation(): Range | undefined;
     /** 固定をすべて解除する。 */
     unfreeze(): void;
+  }
+
+  /**
+   * グラフオブジェクト(公式リファレンス excelscript.chart.yml 実在)。
+   * 本プロジェクトの addChart が使う面(名前・種類・タイトル・位置)だけを
+   * 宣言している。
+   */
+  interface Chart {
+    /** グラフ名(自動採番)を取得する。 */
+    getName(): string;
+    /** グラフの種類を取得する。 */
+    getChartType(): ChartType;
+    /** グラフのタイトルオブジェクト(テキスト・表示状態)を取得する。 */
+    getTitle(): ChartTitle;
+    /**
+     * グラフをワークシート上のセル位置に配置する(公式リファレンス
+     * excelscript.chart.yml の setPosition 参照。endCell は本プロジェクトでは
+     * 未使用)。
+     */
+    setPosition(startCell: Range | string, endCell?: Range | string): void;
+  }
+
+  /** グラフのタイトルオブジェクト(公式リファレンス excelscript.charttitle.yml)。本プロジェクトが使う面のみ宣言。 */
+  interface ChartTitle {
+    /** タイトルの文字列を取得する。 */
+    getText(): string;
+    /** タイトルの文字列を設定する。 */
+    setText(text: string): void;
+    /** タイトルが表示されているかどうかを取得する。 */
+    getVisible(): boolean;
+    /** タイトルの表示・非表示を設定する。 */
+    setVisible(visible: boolean): void;
   }
 
   interface Range {
@@ -308,6 +474,8 @@ declare namespace ExcelScript {
     addConditionalFormat(type: ConditionalFormatType): ConditionalFormat;
     /** このレンジに重なる条件付き書式の一覧を取得する。 */
     getConditionalFormats(): ConditionalFormat[];
+    /** このレンジのソート操作を管理するオブジェクトを取得する(公式リファレンス excelscript.range.yml の getSort 参照)。 */
+    getSort(): RangeSort;
   }
 
   /**
@@ -322,6 +490,18 @@ declare namespace ExcelScript {
     getAreaCount(): number;
     /** シート名込みの A1 形式アドレス(複数矩形はカンマ区切り)を取得する。 */
     getAddress(): string;
+  }
+
+  /**
+   * レンジのソート操作を管理するオブジェクト(公式リファレンス
+   * excelscript.rangesort.yml 実在)。実際の apply() は matchCase/hasHeaders/
+   * orientation/method も受け取るが、本プロジェクトの sortRange は列指定+
+   * 昇順降順のみのシンプルなソートしか提供しないため、fields のみの
+   * オーバーロードとして宣言している(未使用の追加パラメータを渡さずに
+   * 呼び出すのは実在シグネチャ上も有効)。
+   */
+  interface RangeSort {
+    apply(fields: SortField[]): void;
   }
 
   interface RangeFormat {
@@ -490,6 +670,54 @@ declare namespace ExcelScript {
     addRow(index?: number, values?: CellValue[]): void;
     /** テーブルに複数行追加する。index 省略/null/-1 は末尾に追加。 */
     addRows(index?: number, values?: CellValue[][]): void;
+    /** このテーブルのソート操作を管理するオブジェクトを取得する。 */
+    getSort(): TableSort;
+    /**
+     * 列名または列 ID からテーブル列オブジェクトを取得する。存在しない場合は
+     * undefined(公式リファレンス excelscript.table.yml の getColumn 参照。
+     * `getColumnByName`/`getColumnById` も実在するが、本プロジェクトは名前
+     * 指定のみ使うためこの1メンバに絞っている)。
+     */
+    getColumn(key: number | string): TableColumn | undefined;
+    /** このテーブルに現在適用されている全ての列フィルタを解除する。 */
+    clearFilters(): void;
+  }
+
+  /**
+   * テーブルのソート操作を管理するオブジェクト(公式リファレンス
+   * excelscript.tablesort.yml 実在)。実際の apply() は matchCase/method も
+   * 受け取るが、RangeSort と同じ理由で fields のみのオーバーロードとして
+   * 宣言している。
+   */
+  interface TableSort {
+    apply(fields: SortField[]): void;
+  }
+
+  /**
+   * テーブルの列オブジェクト(公式リファレンス excelscript.tablecolumn.yml
+   * 実在)。本プロジェクトが使う面(フィルタ取得)のみ宣言している。
+   */
+  interface TableColumn {
+    /** この列に適用されているフィルタを取得する。 */
+    getFilter(): Filter;
+  }
+
+  /**
+   * テーブル列のフィルタを管理するオブジェクト(公式リファレンス
+   * excelscript.filter.yml 実在)。本プロジェクトの filterTable が使う
+   * 3メンバ(値一覧フィルタ・カスタムフィルタ・クリア)のみ宣言している。
+   */
+  interface Filter {
+    /** 指定した値一覧のいずれかに一致する行だけを表示する「値」フィルタを適用する。 */
+    applyValuesFilter(values: Array<string | FilterDatetime>): void;
+    /**
+     * criterion 文字列(例 ">50"、"*text*")によるカスタムフィルタを適用する。
+     * criteria2/oper(2条件の and/or 結合)は本プロジェクトの filterTable は
+     * 単一条件のみ生成するため実際には渡さない。
+     */
+    applyCustomFilter(criteria1: string, criteria2?: string, oper?: FilterOperator): void;
+    /** この列のフィルタを解除する。 */
+    clear(): void;
   }
 
   interface NamedItem {

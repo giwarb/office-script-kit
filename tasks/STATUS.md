@@ -8,18 +8,19 @@
 
 | ID | タイトル | 状態 | エージェント |
 | --- | --- | --- | --- |
-| T005 | 構造系 + 整形系 + getLayoutMap / captureRangeImage | レビュー中 | implementer: aa7da308c95737539 / reviewer: ac768accd72df7df0 |
+| T006 | 集計・応用系(E 群)の TDD 実装 | レビュー中 | implementer: aab675cfd55ecba24 / reviewer: abf5e2ce8fd0df64c |
 
 ## 待機中
 
 | ID | タイトル | 依存 |
 | --- | --- | --- |
-| T006 | 集計・応用系 + クラウド統合テスト itest.ps1(ping-cloud の後片付け改善含む) | T005 |
+| T007 | クラウド統合テスト itest.ps1(meta-ops.osts の実機実行・実機検証申し送り一式・ping-cloud 後片付け改善) | T006 |
 
 ## 完了
 
 | ID | タイトル | 結果 |
 | --- | --- | --- |
+| T005 | 構造系 + 整形系 + getLayoutMap / captureRangeImage | レビュー 2 ラウンドで OK(Round 1 must: モックの行列シフトの条件付き書式未追従・結合領域縮小漏れ)。テスト 242 件パス。dryRun 時は confirm 不要に整理。freezePanes 合成規則・captureRangeImage 実機検証は T007 に申し送り |
 | T004 | 書き込み系 + メタ命令の TDD 実装 | レビュー 2 ラウンドで OK(Round 1 must: 日本語シート名の自動クオート未対応 → Unicode 対応)。テスト 137 件パス。結合セル実機挙動・エコーバック計算値検証は T006 に申し送り |
 | T003 | インタプリタ基盤と観察系命令の TDD 実装 | レビュー 2 ラウンドで OK(Round 1 must: 架空 API getCellProperties 依存 → 実在 API の上限付き走査に作り直し)。テスト 70 件パス。走査上限 300 の実機計測は T006 に申し送り |
 | T001 | クラウドテスト実行の土台と疎通確認 | レビュー 1 ラウンドで OK。payload 往復含む完全疎通を実測確認。should 2 件(Invoke-Flow の古いコメント → T003 に、ping-cloud の SPO 後片付け → T006 に申し送り) |

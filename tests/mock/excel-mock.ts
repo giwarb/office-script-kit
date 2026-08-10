@@ -275,6 +275,196 @@ function parseAddress(address: string, defaultSheetName: string): ParsedAddress 
   throw new Error("不正なアドレスです: " + address);
 }
 
+/**
+ * ソート用の1フィールド比較。ブランク("")は昇順・降順を問わず常に末尾
+ * (実際の Excel の挙動どおり)。それ以外は数値同士のみ数値比較、それ以外は
+ * 文字列比較(真偽値は "TRUE"/"FALSE" として比較)という簡易実装
+ * (ロケール依存の照合順序等は再現しない。tests/README.md 参照)。
+ */
+function compareForSortField(va: ExcelScript.CellValue, vb: ExcelScript.CellValue, ascending: boolean | undefined): number {
+  const aBlank = va === "";
+  const bBlank = vb === "";
+  if (aBlank || bBlank) {
+    if (aBlank && bBlank) {
+      return 0;
+    }
+    return aBlank ? 1 : -1;
+  }
+  const aNum = typeof va === "number";
+  const bNum = typeof vb === "number";
+  var cmp: number;
+  if (aNum && bNum) {
+    cmp = (va as number) - (vb as number);
+  } else if (aNum !== bNum) {
+    cmp = aNum ? -1 : 1;
+  } else {
+    const as = typeof va === "boolean" ? (va ? "TRUE" : "FALSE") : String(va);
+    const bs = typeof vb === "boolean" ? (vb ? "TRUE" : "FALSE") : String(vb);
+    cmp = as < bs ? -1 : as > bs ? 1 : 0;
+  }
+  return ascending === false ? -cmp : cmp;
+}
+
+/** 値の配列フィルタ("Values" filter)・カスタムフィルタの状態(MockTable が列ごとに保持)。 */
+interface ColumnFilterState {
+  type: "values" | "custom";
+  values?: string[];
+  criterion1?: string;
+  criterion2?: string;
+  oper?: ExcelScript.FilterOperator;
+}
+
+/**
+ * criterion 文字列(例 ">50"、"*text*"、"=abc")をセル値に照合する。
+ * 先頭の比較演算子(">="/"<="/"<>"/">"/"<"/"=")を除いた残りをワイルドカード
+ * ("*"/"?")付き文字列として扱うか、数値として扱うかを自動判定する
+ * 簡易実装(実際の Excel の AutoFilter 構文の完全な再現ではない。
+ * src/meta-ops.ts の buildCustomFilterCriterion が生成する形式のみを
+ * 正しく解釈できれば十分、という割り切り。tests/README.md 参照)。
+ */
+/**
+ * comparand に「エスケープされていない」`*`/`?`(ワイルドカードとして機能する
+ * もの)が含まれるかどうかを判定する。`~*`/`~?`/`~~` はエスケープ済みの
+ * リテラル文字として扱い、ワイルドカードとはみなさない(T006 レビュー
+ * Round 1 [must] 対応。src/meta-ops.ts の buildCustomFilterCriterion が
+ * 生成するチルダエスケープ済み criterion を正しく解釈するための対。
+ * 単純な `indexOf("*")` 判定では、リテラル値としてエスケープされた `~*` も
+ * ワイルドカードと誤検出してしまっていた)。
+ */
+function hasUnescapedWildcard(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (ch === "~") {
+      i++; // 次の1文字(エスケープ対象)を読み飛ばす。
+      continue;
+    }
+    if (ch === "*" || ch === "?") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** チルダエスケープ(`~*`→`*`、`~?`→`?`、`~~`→`~`)を解除し、リテラル文字列に戻す。 */
+function unescapeFilterCriterionValue(text: string): string {
+  var result = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (ch === "~" && i + 1 < text.length) {
+      const next = text.charAt(i + 1);
+      if (next === "*" || next === "?" || next === "~") {
+        result += next;
+        i++;
+        continue;
+      }
+    }
+    result += ch;
+  }
+  return result;
+}
+
+function matchesCriterion(cellValue: ExcelScript.CellValue, criterion: string): boolean {
+  const m = /^(>=|<=|<>|>|<|=)?([\s\S]*)$/.exec(criterion);
+  const op = m && m[1] ? m[1] : "=";
+  const comparand = m ? m[2] : criterion;
+
+  if (hasUnescapedWildcard(comparand)) {
+    const isMatch = wildcardToRegExp(comparand).test(String(cellValue));
+    return op === "<>" ? !isMatch : isMatch;
+  }
+
+  // ワイルドカードを含まない(チルダエスケープ済みのリテラルを含む)場合は、
+  // エスケープを解除したリテラル文字列で比較する。
+  const literalComparand = unescapeFilterCriterionValue(comparand);
+  const cellNum = typeof cellValue === "number" ? cellValue : cellValue !== "" && !isNaN(Number(cellValue)) ? Number(cellValue) : null;
+  const compNum = literalComparand !== "" && !isNaN(Number(literalComparand)) ? Number(literalComparand) : null;
+
+  if (op === "=") {
+    if (cellNum !== null && compNum !== null) {
+      return cellNum === compNum;
+    }
+    return String(cellValue).toLowerCase() === literalComparand.toLowerCase();
+  }
+  if (op === "<>") {
+    if (cellNum !== null && compNum !== null) {
+      return cellNum !== compNum;
+    }
+    return String(cellValue).toLowerCase() !== literalComparand.toLowerCase();
+  }
+  if (cellNum === null || compNum === null) {
+    return false;
+  }
+  switch (op) {
+    case ">":
+      return cellNum > compNum;
+    case ">=":
+      return cellNum >= compNum;
+    case "<":
+      return cellNum < compNum;
+    case "<=":
+      return cellNum <= compNum;
+    default:
+      return false;
+  }
+}
+
+/**
+ * 正規表現の特殊文字1文字をエスケープする(wildcardToRegExp の内部ヘルパー)。
+ * `*`/`?` も含める(通常の正規表現特殊文字に加え、wildcardToRegExp では
+ * チルダエスケープ経由でリテラルの `*`/`?` をこの関数に渡すため。この文字
+ * クラスから `*`/`?` が漏れていると、リテラル指定のはずが正規表現の
+ * ワイルドカードとして再解釈されてしまう)。
+ */
+function escapeRegExpChar(ch: string): string {
+  return ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * "*"/"?" を含むワイルドカードパターンを大文字小文字無視の正規表現に変換する。
+ * `~*`/`~?`/`~~` のチルダエスケープを解釈し、エスケープされた `*`/`?`/`~` は
+ * ワイルドカードではなくリテラル文字として正規表現に埋め込む(T006 レビュー
+ * Round 1 [must] 対応。src/meta-ops.ts の escapeFilterCriterionValue と対称)。
+ */
+function wildcardToRegExp(pattern: string): RegExp {
+  var out = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern.charAt(i);
+    if (ch === "~" && i + 1 < pattern.length) {
+      const next = pattern.charAt(i + 1);
+      if (next === "*" || next === "?" || next === "~") {
+        out += escapeRegExpChar(next);
+        i++;
+        continue;
+      }
+    }
+    if (ch === "*") {
+      out += ".*";
+      continue;
+    }
+    if (ch === "?") {
+      out += ".";
+      continue;
+    }
+    out += escapeRegExpChar(ch);
+  }
+  return new RegExp("^" + out + "$", "i");
+}
+
+/** 列フィルタ1件(値一覧 or カスタム)にセル値が一致するかどうかを判定する。 */
+function matchesColumnFilter(cellValue: ExcelScript.CellValue, state: ColumnFilterState): boolean {
+  if (state.type === "values") {
+    return (state.values || []).some(function (v) {
+      return v === String(cellValue);
+    });
+  }
+  const pass1 = matchesCriterion(cellValue, state.criterion1 || "");
+  if (state.criterion2 === undefined) {
+    return pass1;
+  }
+  const pass2 = matchesCriterion(cellValue, state.criterion2);
+  return state.oper === "or" ? pass1 || pass2 : pass1 && pass2;
+}
+
 export class MockRange implements ExcelScript.Range {
   private sheet: MockWorksheet;
   private rowStart: number;
@@ -577,6 +767,37 @@ export class MockRange implements ExcelScript.Range {
   /** このレンジに重なる条件付き書式の一覧を取得する(テスト用の検証手段としても使う)。 */
   getConditionalFormats(): ExcelScript.ConditionalFormat[] {
     return this.sheet._getConditionalFormatsOverlapping(this.rowStart, this.colStart, this.rowEnd, this.colEnd);
+  }
+
+  /** このレンジのソート操作を管理するオブジェクトを取得する。 */
+  getSort(): ExcelScript.RangeSort {
+    return new MockRangeSort(this.sheet, this.rowStart, this.colStart, this.rowEnd, this.colEnd);
+  }
+}
+
+/**
+ * Range.getSort() の戻り値。実際に行の並べ替えを行う(src/meta-ops.ts の
+ * sortRange から使われる)。値・数式は行単位で一緒に移動するが、書式
+ * (フォント色・塗り・罫線・数値書式等)は移動しない、という割り切りを
+ * 実装している(理由・トレードオフは tests/README.md 参照)。
+ */
+class MockRangeSort implements ExcelScript.RangeSort {
+  private sheet: MockWorksheet;
+  private rowStart: number;
+  private colStart: number;
+  private rowEnd: number;
+  private colEnd: number;
+
+  constructor(sheet: MockWorksheet, rowStart: number, colStart: number, rowEnd: number, colEnd: number) {
+    this.sheet = sheet;
+    this.rowStart = rowStart;
+    this.colStart = colStart;
+    this.rowEnd = rowEnd;
+    this.colEnd = colEnd;
+  }
+
+  apply(fields: ExcelScript.SortField[]): void {
+    this.sheet._sortRows(this.rowStart, this.rowEnd, this.colStart, this.colEnd, fields);
   }
 }
 
@@ -1019,6 +1240,7 @@ export class MockWorksheet implements ExcelScript.Worksheet {
   private columnWidths: Map<number, number> = new Map();
   private freezePanesState: FreezePanesState = { rows: 0, columns: 0 };
   private conditionalFormats: Array<{ area: MergedArea; cf: MockConditionalFormat }> = [];
+  private charts: MockChart[] = [];
 
   constructor(workbook: MockWorkbook, name: string) {
     this.workbook = workbook;
@@ -1161,6 +1383,19 @@ export class MockWorksheet implements ExcelScript.Worksheet {
   /** ウィンドウ枠の固定(フリーズペイン)を操作するオブジェクトを取得する。 */
   getFreezePanes(): ExcelScript.WorksheetFreezePanes {
     return new MockWorksheetFreezePanes(this);
+  }
+
+  /** 新しいグラフを作成する(seriesBy は本プロジェクトでは未使用)。 */
+  addChart(type: ExcelScript.ChartType, sourceData: ExcelScript.Range, seriesBy?: ExcelScript.ChartSeriesBy): ExcelScript.Chart {
+    const name = this.workbook._generateChartName();
+    const chart = new MockChart(name, type, sourceData.getAddress());
+    this.charts.push(chart);
+    return chart;
+  }
+
+  /** このシートに属するグラフ一覧を取得する。 */
+  getCharts(): ExcelScript.Chart[] {
+    return this.charts.slice();
   }
 
   // --- 以下は MockRange / テストコードから使う内部ヘルパー(ExcelScript API ではない) ---
@@ -1605,6 +1840,65 @@ export class MockWorksheet implements ExcelScript.Worksheet {
   _setFreezePanesState(state: FreezePanesState): void {
     this.freezePanesState = state;
   }
+
+  /**
+   * [rowStart, rowEnd] の行を fields の条件で並べ替える(Range.getSort().apply()
+   * / Table.getSort().apply() の実装本体)。[colStart, colEnd] の列範囲に
+   * 含まれる値・数式だけを行単位で一緒に移動する。書式(フォント色・塗り・
+   * 罫線・数値書式・配置・折り返し・テキスト方向)は移動しない(実装コストと
+   * のトレードオフとして意図的に割り切っている。詳細は tests/README.md)。
+   * 数式は「明示的に setFormulas されていたセルかどうか」を保ったまま移動
+   * する(未設定セルに空のフォールバック文字列を書き込まないよう、
+   * 生の Map エントリの有無で判定する)。
+   */
+  _sortRows(rowStart: number, rowEnd: number, colStart: number, colEnd: number, fields: ExcelScript.SortField[]): void {
+    const rowCount = rowEnd - rowStart + 1;
+    const width = colEnd - colStart + 1;
+    interface SnapshotRow {
+      values: ExcelScript.CellValue[];
+      formulas: Array<string | undefined>;
+    }
+    const snapshot: SnapshotRow[] = [];
+    for (let r = rowStart; r <= rowEnd; r++) {
+      const values: ExcelScript.CellValue[] = [];
+      const formulas: Array<string | undefined> = [];
+      for (let c = colStart; c <= colEnd; c++) {
+        values.push(this._getValue(r, c));
+        formulas.push(this.formulas.get(r + "," + c));
+      }
+      snapshot.push({ values: values, formulas: formulas });
+    }
+
+    const order: number[] = [];
+    for (let i = 0; i < rowCount; i++) {
+      order.push(i);
+    }
+    order.sort(function (ia, ib) {
+      for (let i = 0; i < fields.length; i++) {
+        const f = fields[i];
+        const cmp = compareForSortField(snapshot[ia].values[f.key], snapshot[ib].values[f.key], f.ascending);
+        if (cmp !== 0) {
+          return cmp;
+        }
+      }
+      return ia - ib; // 安定ソート(同値は元の順序を保つ)。
+    });
+
+    for (let i = 0; i < rowCount; i++) {
+      const src = snapshot[order[i]];
+      const destRow = rowStart + i;
+      for (let c = 0; c < width; c++) {
+        const destCol = colStart + c;
+        this._setValue(destRow, destCol, src.values[c]);
+        const f = src.formulas[c];
+        if (f === undefined) {
+          this.formulas.delete(destRow + "," + destCol);
+        } else {
+          this._setFormula(destRow, destCol, f);
+        }
+      }
+    }
+  }
 }
 
 /**
@@ -1621,6 +1915,9 @@ export class MockTable implements ExcelScript.Table {
   private rowEnd: number;
   private colEnd: number;
   private hasHeaders: boolean;
+  // 列オフセット(0-based、テーブル内の相対位置)ごとのフィルタ状態。
+  // filterTable/clearFilters(sortTable のソート後の再計算含む)で使う。
+  private columnFilters: Map<number, ColumnFilterState> = new Map();
 
   constructor(
     sheet: MockWorksheet,
@@ -1710,6 +2007,212 @@ export class MockTable implements ExcelScript.Table {
     }
     this.rowEnd += rowsToInsert;
   }
+
+  /** このテーブルのソート操作を管理するオブジェクトを取得する。 */
+  getSort(): ExcelScript.TableSort {
+    return new MockTableSort(this);
+  }
+
+  /**
+   * 列名(ヘッダ文字列との完全一致)または列 ID(0-based のテーブル内相対
+   * オフセットとして扱う簡易実装)からテーブル列オブジェクトを取得する。
+   * ヘッダを持たないテーブルへの文字列指定は undefined を返す。
+   */
+  getColumn(key: number | string): ExcelScript.TableColumn | undefined {
+    if (typeof key === "number") {
+      if (key < 0 || key > this.colEnd - this.colStart) {
+        return undefined;
+      }
+      return new MockTableColumn(this, key);
+    }
+    if (!this.hasHeaders) {
+      return undefined;
+    }
+    const headerValues = this.getHeaderRowRange().getValues()[0];
+    for (let i = 0; i < headerValues.length; i++) {
+      if (String(headerValues[i]) === key) {
+        return new MockTableColumn(this, i);
+      }
+    }
+    return undefined;
+  }
+
+  /** このテーブルに現在適用されている全ての列フィルタを解除する。 */
+  clearFilters(): void {
+    this.columnFilters.clear();
+    this._recomputeFilterVisibility();
+  }
+
+  /** MockTableSort.apply() から呼ばれる実装本体。ソート後、有効なフィルタがあれば可視状態を再計算する。 */
+  _applySort(fields: ExcelScript.SortField[]): void {
+    const dataRowStart = this.hasHeaders ? this.rowStart + 1 : this.rowStart;
+    this.sheet._sortRows(dataRowStart, this.rowEnd, this.colStart, this.colEnd, fields);
+    if (this.columnFilters.size > 0) {
+      this._recomputeFilterVisibility();
+    }
+  }
+
+  /** MockFilter.applyValuesFilter()/applyCustomFilter() から呼ばれる実装本体。 */
+  _setColumnFilter(offset: number, state: ColumnFilterState): void {
+    this.columnFilters.set(offset, state);
+    this._recomputeFilterVisibility();
+  }
+
+  /** MockFilter.clear() から呼ばれる実装本体。 */
+  _clearColumnFilter(offset: number): void {
+    this.columnFilters.delete(offset);
+    this._recomputeFilterVisibility();
+  }
+
+  /**
+   * 現在の columnFilters(列ごとの条件)を全データ行に適用し直し、条件を
+   * 満たさない行を非表示にする(実際の Excel の AutoFilter と同様、複数列に
+   * フィルタがある場合は全条件の AND)。Range.getRowHidden()/setRowHidden()
+   * と同じ行非表示状態(MockWorksheet.hiddenRows)を再利用しているため、
+   * テストからは対象行の Range.getRowHidden() で検証できる。
+   */
+  private _recomputeFilterVisibility(): void {
+    const dataRowStart = this.hasHeaders ? this.rowStart + 1 : this.rowStart;
+    for (let r = dataRowStart; r <= this.rowEnd; r++) {
+      let visible = true;
+      this.columnFilters.forEach((state, offset) => {
+        if (!visible) {
+          return;
+        }
+        const cellValue = this.sheet._getValue(r, this.colStart + offset);
+        if (!matchesColumnFilter(cellValue, state)) {
+          visible = false;
+        }
+      });
+      this.sheet._setRowHidden(r, !visible);
+    }
+  }
+}
+
+/** Table.getSort() の戻り値。実装は MockWorksheet._sortRows() を、テーブルのデータ本体範囲に限定して呼び出す。 */
+class MockTableSort implements ExcelScript.TableSort {
+  private table: MockTable;
+
+  constructor(table: MockTable) {
+    this.table = table;
+  }
+
+  apply(fields: ExcelScript.SortField[]): void {
+    this.table._applySort(fields);
+  }
+}
+
+/** Table.getColumn() の戻り値。本プロジェクトが使う面(フィルタ取得)だけを実装する。 */
+class MockTableColumn implements ExcelScript.TableColumn {
+  private table: MockTable;
+  private offset: number;
+
+  constructor(table: MockTable, offset: number) {
+    this.table = table;
+    this.offset = offset;
+  }
+
+  getFilter(): ExcelScript.Filter {
+    return new MockFilter(this.table, this.offset);
+  }
+}
+
+/**
+ * TableColumn.getFilter() の戻り値。適用した条件を MockTable に記録し、
+ * 実際にデータ行を評価して非表示状態(Range.getRowHidden())を更新する
+ * (「フィルタをかけた」という状態だけを記録するのではなく、実際に絞り込み
+ * 結果を再現する実装。tests/README.md 参照)。
+ */
+class MockFilter implements ExcelScript.Filter {
+  private table: MockTable;
+  private offset: number;
+
+  constructor(table: MockTable, offset: number) {
+    this.table = table;
+    this.offset = offset;
+  }
+
+  applyValuesFilter(values: Array<string | ExcelScript.FilterDatetime>): void {
+    const strValues = values.map(function (v) {
+      return typeof v === "string" ? v : String(v.date);
+    });
+    this.table._setColumnFilter(this.offset, { type: "values", values: strValues });
+  }
+
+  applyCustomFilter(criteria1: string, criteria2?: string, oper?: ExcelScript.FilterOperator): void {
+    this.table._setColumnFilter(this.offset, { type: "custom", criterion1: criteria1, criterion2: criteria2, oper: oper });
+  }
+
+  clear(): void {
+    this.table._clearColumnFilter(this.offset);
+  }
+}
+
+/**
+ * Worksheet.addChart() が返すグラフモック。実際の描画は行わず、
+ * 種類・タイトル・位置・ソースレンジのアドレスを保持するだけの状態オブジェクト
+ * (本プロジェクトが addChart で使う面のみ実装)。
+ */
+class MockChart implements ExcelScript.Chart {
+  private name: string;
+  private chartType: ExcelScript.ChartType;
+  private sourceRangeAddress: string;
+  private title: MockChartTitle = new MockChartTitle();
+  private positionAddress: string | null = null;
+
+  constructor(name: string, chartType: ExcelScript.ChartType, sourceRangeAddress: string) {
+    this.name = name;
+    this.chartType = chartType;
+    this.sourceRangeAddress = sourceRangeAddress;
+  }
+
+  getName(): string {
+    return this.name;
+  }
+
+  getChartType(): ExcelScript.ChartType {
+    return this.chartType;
+  }
+
+  getTitle(): ExcelScript.ChartTitle {
+    return this.title;
+  }
+
+  setPosition(startCell: ExcelScript.Range | string, endCell?: ExcelScript.Range | string): void {
+    this.positionAddress = typeof startCell === "string" ? startCell : startCell.getAddress();
+  }
+
+  /** テスト用ヘルパー: グラフのソースデータのアドレスを取得する(ExcelScript API ではない)。 */
+  _getSourceRangeAddress(): string {
+    return this.sourceRangeAddress;
+  }
+
+  /** テスト用ヘルパー: setPosition() で設定された配置先アドレスを取得する(ExcelScript API ではない)。 */
+  _getPositionAddress(): string | null {
+    return this.positionAddress;
+  }
+}
+
+/** Chart.getTitle() の戻り値。テキストと表示状態だけを保持する。 */
+class MockChartTitle implements ExcelScript.ChartTitle {
+  private text = "";
+  private visible = false;
+
+  getText(): string {
+    return this.text;
+  }
+
+  setText(text: string): void {
+    this.text = text;
+  }
+
+  getVisible(): boolean {
+    return this.visible;
+  }
+
+  setVisible(visible: boolean): void {
+    this.visible = visible;
+  }
 }
 
 /** Worksheet.addComment() が返すコメントモック。本プロジェクトで使う面(getContent)だけを実装する。 */
@@ -1769,6 +2272,7 @@ export class MockWorkbook implements ExcelScript.Workbook {
   private activeWorksheet: MockWorksheet;
   private namedItems: MockNamedItem[] = [];
   private tableNameSeq: number = 1;
+  private chartNameSeq: number = 1;
 
   constructor(sheetNames?: string[]) {
     const names = sheetNames && sheetNames.length > 0 ? sheetNames : ["Sheet1"];
@@ -1876,6 +2380,23 @@ export class MockWorkbook implements ExcelScript.Workbook {
   private _isTableNameTaken(name: string): boolean {
     return this.worksheets.some(function (w) {
       return w.getTables().some(function (t) { return t.getName() === name; });
+    });
+  }
+
+  /** MockWorksheet.addChart() から呼ばれる、ワークブック全体で一意なグラフ名を採番する内部ヘルパー。 */
+  _generateChartName(): string {
+    let name = "Chart" + this.chartNameSeq;
+    while (this._isChartNameTaken(name)) {
+      this.chartNameSeq++;
+      name = "Chart" + this.chartNameSeq;
+    }
+    this.chartNameSeq++;
+    return name;
+  }
+
+  private _isChartNameTaken(name: string): boolean {
+    return this.worksheets.some(function (w) {
+      return w.getCharts().some(function (c) { return c.getName() === name; });
     });
   }
 
