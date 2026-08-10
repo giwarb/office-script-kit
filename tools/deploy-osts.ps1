@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    src/meta-ops.ts を本番用 meta-ops.osts にパッケージし、SPO の固定パスへ配置する。
+    osts/meta-ops.osts を(必要なら再生成したうえで)SPO の固定パスへ配置する。
 
 .DESCRIPTION
     Microsoft Copilot Studio のエージェントが標準コネクタ Excel Online (Business) の
@@ -8,15 +8,16 @@
     scriptSource / scriptDrive / scriptId を固定値として設定する(作成者が一度だけ行う作業)。
     このスクリプトはその固定値を用意するための配置ツール。
 
-    1. src/meta-ops.ts の内容をそのまま body に埋め込んだ .osts を生成する
+    1. tools\build-osts.ps1 を内部呼び出しし、src/meta-ops.ts から osts/meta-ops.osts を
+       (リポジトリ内のコミット対象ファイルとして)再生成する。この .osts はブラウザから
+       SPO へ手動アップロードする場合にも使えるよう常にリポジトリに同梱されている
        (生成ロジックは tools\itest.ps1 の New-OskMetaOpsOstsContent と同じ内容を
-       tools\lib\OstsBuilder.ps1 に切り出したものを再利用する。itest.ps1 自体は
-       T008 が並行編集中のため変更しない)
+       tools\lib\OstsBuilder.ps1 に切り出したものを再利用する。itest.ps1 自体は変更しない)
     2. Graph 認証(トークンキャッシュ済みが前提。無ければ対話サインイン)を行い、
        SPO のサイト/drive を解決する
-    3. .osts を SPO の固定パス(既定 "office-script-kit/meta-ops.osts")へアップロードする
-       (同名パスへの再アップロードは PUT による上書きになる。実測では drive item ID は
-       再アップロードでも変わらなかった。詳細は tasks/T009-skill-md/report.md 参照)
+    3. osts/meta-ops.osts を SPO の固定パス(既定 "office-script-kit/meta-ops.osts")へ
+       アップロードする(同名パスへの再アップロードは PUT による上書きになる。実測では
+       drive item ID は再アップロードでも変わらなかった。詳細は docs/M365-SETUP.md 参照)
     4. Copilot Studio のツール設定にそのまま貼れる値(scriptSource / scriptDrive /
        scriptId、および参考として workbook 側の source / drive の候補値)を表示する
 
@@ -29,11 +30,11 @@
 .PARAMETER MetaOpsPath
     パッケージ対象の TypeScript ソース(既定 <リポジトリルート>\src\meta-ops.ts)。
 
+.PARAMETER OstsPath
+    生成・アップロード対象の .osts パス(既定 <リポジトリルート>\osts\meta-ops.osts)。
+
 .PARAMETER ResetToken
     Graph の対話サインインをやり直す(トークンキャッシュを破棄する)。
-
-.PARAMETER KeepLocalFile
-    生成した一時ローカル .osts ファイルを実行後も残す(既定は削除)。
 
 .EXAMPLE
     .\deploy-osts.ps1
@@ -46,32 +47,23 @@ param(
     [string]$RemoteFolder = 'office-script-kit',
     [string]$RemoteFileName = 'meta-ops.osts',
     [string]$MetaOpsPath,
-    [switch]$ResetToken,
-    [switch]$KeepLocalFile
+    [string]$OstsPath,
+    [switch]$ResetToken
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'lib\GraphAuth.ps1')
-. (Join-Path $PSScriptRoot 'lib\OstsBuilder.ps1')
 
-if ([string]::IsNullOrWhiteSpace($MetaOpsPath)) {
-    $MetaOpsPath = Join-Path $PSScriptRoot '..\src\meta-ops.ts'
-}
-$MetaOpsPath = (Resolve-Path -LiteralPath $MetaOpsPath).Path
-
-$workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("osk-deploy-osts-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-New-Item -ItemType Directory -Path $workDir -Force | Out-Null
-$ostsLocalPath = Join-Path $workDir $RemoteFileName
-
-$exitCode = 1
 try {
-    Write-Host '== 1/3: meta-ops.osts をローカルに生成 ==' -ForegroundColor Cyan
-    $ostsContent = New-OskMetaOpsOstsContent -MetaOpsPath $MetaOpsPath
-    [System.IO.File]::WriteAllText($ostsLocalPath, $ostsContent, (New-Object System.Text.UTF8Encoding($false)))
-    Write-Host "  ソース: $MetaOpsPath"
-    Write-Host "  生成先: $ostsLocalPath ($((Get-Item $ostsLocalPath).Length) bytes)"
+    $buildArgs = @{}
+    if (-not [string]::IsNullOrWhiteSpace($MetaOpsPath)) { $buildArgs['MetaOpsPath'] = $MetaOpsPath }
+    if (-not [string]::IsNullOrWhiteSpace($OstsPath)) { $buildArgs['OutputPath'] = $OstsPath }
+
+    Write-Host '== 1/3: meta-ops.osts を再生成(src/meta-ops.ts が最新のリポジトリ同梱ファイルに反映されます) ==' -ForegroundColor Cyan
+    $built = & (Join-Path $PSScriptRoot 'build-osts.ps1') @buildArgs
+    $ostsLocalPath = $built.OutputPath
 
     Write-Host ''
     Write-Host '== 2/3: Graph 認証 + SPO コンテキスト解決 ==' -ForegroundColor Cyan
@@ -97,17 +89,10 @@ try {
     Write-Host "  drive (既定)   : $($ctx.DriveId)"
     Write-Host ''
     Write-Host "  webUrl: $($upload.WebUrl)"
-
-    $exitCode = 0
 }
-finally {
-    if (-not $KeepLocalFile) {
-        Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    else {
-        Write-Host ''
-        Write-Host "  ローカル一時ファイルを保持しました: $workDir"
-    }
+catch {
+    Write-Error $_
+    exit 1
 }
 
-exit $exitCode
+exit 0

@@ -29,9 +29,11 @@ SharePoint Online 上の Excel ブック
 
 | パス | 内容 |
 | --- | --- |
+| `SKILL.md` | AI エージェント(Copilot Studio 等)向けの命令セット利用ガイド。自己完結・ワークフロー中心 |
 | `src/` | Office Scripts インタプリタ本体(単一 TypeScript) |
+| `osts/` | `src/meta-ops.ts` をビルドした本番用 `.osts`(SPO に配置するファイル。コミット対象) |
 | `tests/` | ローカル単体テスト(node:test + 自作 ExcelScript モック) |
-| `tools/` | クラウドテスト用 PowerShell(SPO へのアップロード、フロー呼び出し) |
+| `tools/` | クラウドテスト用 PowerShell(`.osts` のビルド・SPO へのアップロード、フロー呼び出し) |
 | `docs/` | 仕様・テスト・M365 構成ドキュメント |
 
 ## セットアップ

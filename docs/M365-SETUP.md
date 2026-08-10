@@ -138,19 +138,94 @@ Power Automate フロー(HTTP トリガー) ─┘ Excel Online (Business): ス�
 
 ### `.osts` の配置
 
-本番用の `.osts` は `tools\deploy-osts.ps1` でパッケージ・配置する
-(`office-script-kit/meta-ops.osts` が既定パス)。生成ロジックは `tools\itest.ps1` の
-`.osts` 生成(`parameterInfo` に `originalParameterOrder` を含む実機確定形式。
-docs/TESTING.md 参照)と同じものを `tools\lib\OstsBuilder.ps1` に切り出して再利用している。
-実行すると Copilot Studio のツール設定にそのまま使える `scriptSource`(サイト URL)・
-`scriptDrive`(drive ID)・`scriptId`(drive item ID)が表示される。詳細な実行結果は
-`tasks/T009-skill-md/report.md` を参照。
+ビルド済みの本番用 `.osts` は `osts/meta-ops.osts` としてリポジトリに同梱されている
+(`src/meta-ops.ts` から生成したもの。生成ロジックは `tools\itest.ps1` の `.osts` 生成
+(`parameterInfo` に `originalParameterOrder` を含む実機確定形式。docs/TESTING.md 参照)と
+同じものを `tools\lib\OstsBuilder.ps1` に切り出して再利用している)。`src/meta-ops.ts` を
+更新したときは、コミット前に `tools\build-osts.ps1` を実行して `osts/meta-ops.osts` を
+再生成すること(`tests\osts-sync.test.ts` が両者の不一致を `npm test` で検出する)。
+
+SPO への配置方法は 2 通りある。
+
+**方法A: `tools\deploy-osts.ps1` による自動配置(推奨)**
+
+```powershell
+tools\deploy-osts.ps1
+```
+
+内部で `tools\build-osts.ps1` を呼んで `osts/meta-ops.osts` を最新化したうえで、Graph 認証
+(トークンキャッシュ済みが前提。無ければ対話サインイン)を行い、SPO の固定パス(既定
+`office-script-kit/meta-ops.osts`)へアップロードする。実行すると Copilot Studio のツール
+設定にそのまま使える `scriptSource`(サイト URL)・`scriptDrive`(drive ID)・`scriptId`
+(drive item ID)が表示される。
+
+**方法B: リポジトリ同梱の `.osts` をブラウザで手動アップロード**
+
+自動化ツールを使わずに配置したい場合(例: Graph アプリ登録前の暫定確認、CI を通さない
+手作業運用)は、リポジトリの `osts/meta-ops.osts` をそのまま SPO の対象ドキュメント
+ライブラリ(既定なら `office-script-kit/` フォルダ配下)へブラウザからドラッグ&ドロップ
+またはアップロードすればよい。ファイル名・配置場所は方法Aの既定(`office-script-kit/
+meta-ops.osts`)に揃えておくと、後述の scriptId 取得手順や再デプロイ時の運用と整合する。
+
+手動アップロード時は `scriptId`(drive item ID)を別途取得する必要がある(下記(b)参照)。
+
+**(b) 手動アップロード時の `scriptId`(drive item ID)の取得方法**
+
+手動アップロードは Graph の drive item ID をその場で表示してくれないため、Graph API を
+直接叩いて取得する。認証・サイト解決は既存ツールを流用できる:
+
+```powershell
+. .\tools\lib\GraphAuth.ps1
+$accessToken = Get-GraphAccessToken
+$ctx = .\tools\Get-SpoContext.ps1 -AccessToken $accessToken
+
+$headers = @{ Authorization = "Bearer $($ctx.AccessToken)"; Accept = 'application/json' }
+$item = Invoke-RestMethod -Method Get -Headers $headers `
+  -Uri "https://graph.microsoft.com/v1.0/drives/$($ctx.DriveId)/root:/office-script-kit/meta-ops.osts"
+
+$item.id       # これが scriptId(drive item ID)
+$ctx.SiteUrl   # scriptSource
+$ctx.DriveId   # scriptDrive
+```
+
+(フォルダ名・ファイル名を既定から変えた場合は URL の `office-script-kit/meta-ops.osts` を
+実際のパスに置き換える。)
 
 **再デプロイ時の `scriptId` の安定性(2026-08-10 実機確認済み)**: 同一パス
-(`office-script-kit/meta-ops.osts`)への `tools\deploy-osts.ps1` の再実行(上書き
-アップロード)では、**drive item ID(scriptId)は変わらない**ことを実測で確認した
+(`office-script-kit/meta-ops.osts`)への上書きアップロード(方法A の再実行、または方法B の
+手動再アップロード)では、**drive item ID(scriptId)は変わらない**ことを実測で確認した
 (1回目 `itemId=01FAYADNYWWWYDZYRCVRFJYGESX76UUIGC` に対し、2回目の再デプロイでも
 同一の item ID)。したがって Copilot Studio 側に一度設定した `scriptId` は、`.osts` を
 更新するたびに設定し直す必要はない。ただし SPO 上でファイルを**削除してから再作成**した
-場合は新しい item ID が発行されるため、`.osts` の更新は必ず同じパスへの上書き
-(`tools\deploy-osts.ps1` の再実行)で行い、削除→再作成はしないこと。
+場合は新しい item ID が発行されるため、`.osts` の更新は必ず同じパスへの上書きで行い、
+削除→再作成はしないこと。
+
+### (c) Copilot Studio のツール設定(固定値と可変値の対応表)
+
+Copilot Studio のエージェントにツール(標準コネクタ Excel Online (Business) の「スクリプトの
+実行(ビジネス)」)を追加し、以下のように設定する。
+
+| 入力パラメータ | 設定値 | 固定/可変 |
+| --- | --- | --- |
+| `Script Source` | 上記手順で得た `scriptSource`(SPO サイト URL) | 固定値 |
+| `Script Drive` | 上記手順で得た `scriptDrive`(drive ID) | 固定値 |
+| `Script` | 上記手順で得た `scriptId`(drive item ID) | 固定値 |
+| `Source` | 対象ブックが同じサイトにあるなら `scriptSource` と同じ値 | 固定値(運用がブック1つ固定なら) |
+| `Drive` | 対象ブックが同じライブラリにあるなら `scriptDrive` と同じ値 | 固定値(運用がブック1つ固定なら) |
+| `File` | 操作対象の Excel ブック | **可変**(エージェントが呼び出し時に解決) |
+| `payload`(`ScriptParameters`) | エンベロープ JSON を文字列化したもの | **可変**(エージェントが呼び出し時に組み立てる) |
+
+**可変にするのは `File` と `payload` の2つだけ。** UI の細かい操作手順は Copilot Studio 側の
+変更が早いためここでは扱わない。
+
+### (d) SKILL.md をエージェントの instructions として貼る
+
+エージェントの instructions(システムプロンプト相当)には、リポジトリルートの `SKILL.md` の
+内容をそのまま設定する。`SKILL.md` は他ファイルへの参照なしで自己完結しており、命令セット
+(ops)の組み立て方・ワークフロー別の使用例・命令カタログ・エラーコードまで1枚に収まっている。
+
+**この構成(コネクタ直接呼び出しでの `payload` の渡り方)は Copilot Studio 環境での実機
+検証をしていない**(6節の対比表を参照)。初回セットアップ時は、まず `SKILL.md` にも書いて
+ある通り単純な命令(`getWorkbookInfo` 1件)で疎通を確認してから本運用に進むこと。もし
+`payload` が期待通りに渡っていない挙動が見えたら、Copilot Studio 側のツール定義(パラメータ
+の型指定・JSON への変換設定)を調整する必要がある。
