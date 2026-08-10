@@ -8,9 +8,11 @@
     3. 両ファイルを Documents ライブラリの office-script-kit/ フォルダへアップロードする
     4. TestFlowEndpoint(Power Automate HTTP トリガー)を呼び出し、Office Scripts の戻り値を表示する
 
-    RunScriptProdV2 の scriptId / parameterJson の正確な受け渡し形式は事前に確定していないため、
-    scriptId は「生の ms-officescript:// URI」を最初に試し、失敗したら URL エンコード版を再試行する。
-    どちらで通ったかは実行結果のコンソール出力に明記される。
+    RunScriptProdV2 の scriptId / parameterJson の正確な受け渡し形式は 2026-08-10 の実験で確定済み
+    (docs/TESTING.md「RunScriptProdV2 パラメータの受け渡し形式」参照)。scriptId は .osts の drive
+    item ID をそのまま渡す(`ms-officescript://sharepoint_itemlink/<itemId>` 形式は
+    "Script identifier format was invalid." で拒否されるため使わない)。再試行ロジックは無く、
+    確定した形式で一度だけ呼び出す。
 
 .PARAMETER ResetToken
     Graph の対話サインインをやり直す(トークンキャッシュを破棄する)。
@@ -109,6 +111,50 @@ function main(workbook: ExcelScript.Workbook, payload: string): string {
     }
 
     return ($ostsObject | ConvertTo-Json -Depth 6)
+}
+
+function Remove-OskSpoFileBestEffort {
+    <#
+    .SYNOPSIS
+        SPO 上のテストファイルをベストエフォートで削除する(T001 review [should] 対応)。
+
+    .DESCRIPTION
+        Graph DELETE で drive item を削除する。Excel Online のセッションロックにより
+        423 (Locked) が返る場合(直前まで RunScriptProdV2 で開いていた .xlsx に多い)は
+        4 秒待って 1 回だけリトライし、それでも失敗したら警告を表示して処理を続行する
+        (呼び出し元は例外を投げられても困るため、ここでは例外を投げない)。
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$DriveId,
+        [Parameter(Mandatory)][string]$ItemId,
+        [Parameter(Mandatory)][string]$DisplayName,
+        [Parameter(Mandatory)][string]$AccessToken
+    )
+
+    $headers = @{ Authorization = "Bearer $AccessToken" }
+    $uri = "https://graph.microsoft.com/v1.0/drives/$DriveId/items/$ItemId"
+
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        try {
+            Invoke-RestMethod -Method Delete -Uri $uri -Headers $headers | Out-Null
+            Write-Host "  SPO 上のテストファイルを削除しました: $DisplayName"
+            return
+        }
+        catch {
+            $statusCode = $null
+            if ($_.Exception.Response) {
+                $statusCode = [int]$_.Exception.Response.StatusCode
+            }
+            if ($statusCode -eq 423 -and $attempt -eq 1) {
+                Write-Host "  $DisplayName は Excel Online のセッションロック中(423)。4 秒待ってリトライします。"
+                Start-Sleep -Seconds 4
+                continue
+            }
+            Write-Warning "SPO 上のテストファイルを削除できませんでした($DisplayName)。手動での削除を検討してください。詳細: $(Get-OskOAuthErrorMessage -ErrorRecord $_)"
+            return
+        }
+    }
 }
 
 function New-OskMinimalXlsx {
@@ -356,5 +402,19 @@ finally {
     }
     else {
         Write-Host "ローカル一時ファイルを保持しました: $workDir"
+    }
+
+    # SPO 側にアップロードしたテストファイルもベストエフォートで削除する(T001 review [should] 対応)。
+    # $scriptUpload / $xlsxUpload / $ctx は認証・アップロードが成功していれば設定済みのはず。
+    # 早期に失敗して未定義のままの場合は削除しようがないので静かにスキップする。
+    if ((Get-Variable -Name ctx -Scope Local -ErrorAction SilentlyContinue) -and
+        (Get-Variable -Name scriptUpload -Scope Local -ErrorAction SilentlyContinue)) {
+        Write-Host ''
+        Write-Host '== SPO 上のテストファイルを後片付け(ベストエフォート) ==' -ForegroundColor Cyan
+        Remove-OskSpoFileBestEffort -DriveId $ctx.DriveId -ItemId $scriptUpload.ItemId -DisplayName $scriptUpload.Path -AccessToken $ctx.AccessToken
+    }
+    if ((Get-Variable -Name ctx -Scope Local -ErrorAction SilentlyContinue) -and
+        (Get-Variable -Name xlsxUpload -Scope Local -ErrorAction SilentlyContinue)) {
+        Remove-OskSpoFileBestEffort -DriveId $ctx.DriveId -ItemId $xlsxUpload.ItemId -DisplayName $xlsxUpload.Path -AccessToken $ctx.AccessToken
     }
 }

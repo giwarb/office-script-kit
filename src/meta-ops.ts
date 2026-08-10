@@ -795,7 +795,17 @@ function findTable(workbook: ExcelScript.Workbook, name: string): { table: Excel
   for (let i = 0; i < sheets.length; i++) {
     const t = sheets[i].getTable(name);
     if (t) {
-      return { table: t, sheet: sheets[i] };
+      // sheets[i] をそのまま「テーブルの所属シート」として返さない。実機の
+      // Worksheet.getTable(name) はテーブル名がブック全体で一意であることを
+      // 前提に、呼び出したシートに関わらずブック内のどこにあるテーブルでも
+      // 見つけて返す(=そのシート固有の検索ではない)ことが T007 のクラウド
+      // 統合テストで判明した。ローカルの ExcelScript モックはシート単位の
+      // 検索として実装されていたため、この差異はローカルテストでは検出でき
+      // なかった(常に最初に走査したシート、たいてい先頭シートが誤って
+      // "所属シート"として返り、fillFormulaColumn 等の所属チェックが実機で
+      // 常に失敗する不具合を引き起こしていた。詳細は report.md 参照)。
+      // 真の所属シートは t.getRange().getWorksheet() で取得する。
+      return { table: t, sheet: t.getRange().getWorksheet() };
     }
   }
   return null;
@@ -944,15 +954,15 @@ interface WriteRangeResult {
 function writeRange(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): WriteRangeResult {
   const target = requireString(op, "target");
   const grid = requireValuesGrid(op, "values");
-  const resolved = resolveWriteRange(workbook, target, grid.rowCount, grid.colCount);
-  checkMergedCellWrite(resolved.range, resolved.sheetName);
+  const range = resolveWriteRange(workbook, target, grid.rowCount, grid.colCount);
+  checkMergedCellWrite(range, range.getWorksheet().getName());
 
   const dryRun = isDryRun(options);
   if (!dryRun) {
-    resolved.range.setValues(grid.arr);
+    range.setValues(grid.arr);
   }
   return {
-    address: resolved.range.getAddress(),
+    address: range.getAddress(),
     rowCount: grid.rowCount,
     columnCount: grid.colCount,
     dryRun: dryRun,
@@ -974,8 +984,8 @@ interface SetFormulasResult {
 function setFormulas(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOptions): SetFormulasResult {
   const target = requireString(op, "target");
   const grid = requireFormulasGrid(op, "formulas");
-  const resolved = resolveWriteRange(workbook, target, grid.rowCount, grid.colCount);
-  checkMergedCellWrite(resolved.range, resolved.sheetName);
+  const range = resolveWriteRange(workbook, target, grid.rowCount, grid.colCount);
+  checkMergedCellWrite(range, range.getWorksheet().getName());
 
   const quoted = grid.arr.map(function (row) {
     return row.map(function (f) { return autoQuoteSheetNames(f); });
@@ -984,11 +994,11 @@ function setFormulas(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOp
   const dryRun = isDryRun(options);
   var preview: EchoCell[] = [];
   if (!dryRun) {
-    resolved.range.setFormulas(quoted);
-    preview = echoFirstCells(resolved.range, resolved.sheetName, SET_FORMULAS_ECHO_MAX_CELLS);
+    range.setFormulas(quoted);
+    preview = echoFirstCells(range, range.getWorksheet().getName(), SET_FORMULAS_ECHO_MAX_CELLS);
   }
   return {
-    address: resolved.range.getAddress(),
+    address: range.getAddress(),
     rowCount: grid.rowCount,
     columnCount: grid.colCount,
     dryRun: dryRun,
@@ -1218,18 +1228,31 @@ function clearRange(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOpt
 
 // ---- B群共通ヘルパー ----
 
-interface WriteTarget {
-  range: ExcelScript.Range;
-  sheetName: string;
-}
-
 /**
  * target を書き込み先レンジに解決する。target が単一セル(コロン無し)の
  * 場合は values/formulas の寸法から範囲を自動決定し、target が明示範囲
  * (コロン有り)の場合は寸法が一致するか検証して不一致なら SIZE_MISMATCH を
  * 投げる(docs/SPEC.md writeRange 参照。setFormulas にも同じ規約を適用する)。
+ *
+ * 戻り値は ExcelScript.Range を直接返す(シート名も含めて `{ range, sheetName }`
+ * のような自前のオブジェクトで包んで返さない)。実機のクラウド統合テスト
+ * (T007)で、`{ range: ExcelScript.Range; sheetName: string }` という自前の
+ * インターフェースで包んで返し、呼び出し側で `resolved.range` のようにプロパ
+ * ティ経由で取り出して**別の関数の引数として渡す**(例:
+ * `checkMergedCellWrite(resolved.range, resolved.sheetName)`)と、Office
+ * Scripts の実行環境(RunScriptProdV2)のリンタが
+ * `Linter error: ... Aliasing or assignment of Office Scripts APIs is not
+ * allowed.` でコンパイル自体を拒否することが判明した(ローカルの `tsc` /
+ * `ts.transpileModule` ではこの制約は検出されず、実機でしか再現しない)。
+ * `resolved.range.getAddress()` のように**取得した直後にメソッドを直接
+ * チェーンする**分には問題なく、問題になるのは「自前オブジェクトのプロパ
+ * ティから取り出した API オブジェクトを、変数に代入する/別関数の引数として
+ * 渡す」場合だけと実機で切り分け済み(詳細は report.md 参照)。そのため本
+ * 関数は Range を直接返す設計にし、呼び出し側でシート名が必要な場合は
+ * `range.getWorksheet().getName()`(文字列を返すので代入しても問題ない)を
+ * その都度呼び出す。
  */
-function resolveWriteRange(workbook: ExcelScript.Workbook, target: string, rowCount: number, colCount: number): WriteTarget {
+function resolveWriteRange(workbook: ExcelScript.Workbook, target: string, rowCount: number, colCount: number): ExcelScript.Range {
   const parsed = splitTarget(target, workbook.getActiveWorksheet().getName());
   const sheet = resolveWorksheet(workbook, parsed.sheetName);
   const isExplicitRange = parsed.rangeAddress.indexOf(":") >= 0;
@@ -1246,14 +1269,14 @@ function resolveWriteRange(workbook: ExcelScript.Workbook, target: string, rowCo
       );
     }
     if (rowCount === 1 && colCount === 1) {
-      return { range: anchor, sheetName: parsed.sheetName };
+      return anchor;
     }
     const startRow0 = anchor.getRowIndex();
     const startCol0 = anchor.getColumnIndex();
     const startAddr = columnIndexToLetters(startCol0) + (startRow0 + 1);
     const endAddr = columnIndexToLetters(startCol0 + colCount - 1) + (startRow0 + rowCount);
     try {
-      return { range: sheet.getRange(startAddr + ":" + endAddr), sheetName: parsed.sheetName };
+      return sheet.getRange(startAddr + ":" + endAddr);
     } catch (e) {
       throw metaError(
         "INVALID_RANGE",
@@ -1281,7 +1304,7 @@ function resolveWriteRange(workbook: ExcelScript.Workbook, target: string, rowCo
       "target を左上セルのみの指定にするか、データの寸法を range に合わせてください。"
     );
   }
-  return { range: range, sheetName: parsed.sheetName };
+  return range;
 }
 
 /**
@@ -1714,7 +1737,14 @@ function createTable(workbook: ExcelScript.Workbook, op: MetaOp, options: MetaOp
 
   var table: ExcelScript.Table;
   try {
-    table = sheet.addTable(range.getAddress(), hasHeaders);
+    // sheet.addTable() の address 引数はそのシート内のローカルなアドレス
+    // (シート名の接頭辞なし)を渡す。range.getAddress() はシート名接頭辞つき
+    // ("Data!A1:D4" 等)を返すため、これをそのまま渡すと(呼び出し先の sheet
+    // オブジェクトとは無関係に)テーブルがアクティブシート側に作成されてしまう
+    // 実機の不具合を T007 のクラウド統合テストで発見した(ローカルの
+    // ExcelScript モックは接頭辞の有無を区別しないため検出できなかった。
+    // 詳細は report.md 参照)。ローカルアドレス(parsed.rangeAddress)を渡す。
+    table = sheet.addTable(parsed.rangeAddress, hasHeaders);
   } catch (e) {
     throw metaError(
       "INVALID_RANGE",

@@ -190,6 +190,18 @@ A1 形式のアドレス解決(`sheet.getRange(address)`)は以下をサポー�
     `buildCustomFilterCriterion()` が生成する形式(独自の比較演算子語彙
     `FILTER_OPERATORS` から変換される文字列)を正しく解釈できれば十分、
     という割り切り
+  - **チルダエスケープ(T006 Round 1 [must] 対応)**: `equals`/`notEquals`/
+    `contains`/`beginsWith`/`endsWith` の5演算子は、`value` に含まれる
+    `~`/`*`/`?` を `escapeFilterCriterionValue()`(`src/meta-ops.ts`)が
+    `~`→`~~`、`*`→`~*`、`?`→`~?` の順でエスケープしてから criterion に
+    埋め込む(埋め込み順を誤ると自分が挿入したエスケープ用 `~` を再エス
+    ケープしてしまうため、`~` を最初に処理する必要がある)。これにより
+    `value` 自体に `*`/`?` を含む文字列(型番・注記等)でもリテラル一致に
+    なる。`greaterThan` 系の比較演算子はワイルドカード構文の文脈で使われ
+    ないためエスケープ対象外。モック側も対称に `hasUnescapedWildcard()`/
+    `unescapeFilterCriterionValue()`(`tests/mock/excel-mock.ts`)でこの
+    エスケープ構文を解釈してから `wildcardToRegExp()` に渡すよう対応して
+    いる(でなければ src 側のエスケープの効果をモック上で検証できない)
   - 行の非表示状態はシート単位で共有(`MockWorksheet.hiddenRows`)している
     ため、フィルタ適用前に別の理由(手動非表示など)で非表示になっていた
     行がある場合、フィルタの再計算(適用・解除どちらも)で意図せず表示

@@ -153,6 +153,138 @@ DPAPI 保護で保存され、2 回目以降はリフレッシュトークンに
 (トリガー本文のキー)は `main(workbook, payload: string)` の `payload` に対応させるため、
 `{"payload": "<ペイロードを JSON 文字列化したもの>"}` という形の JSON 文字列を渡す。
 
+## クラウド統合テスト(全命令実行): itest.ps1
+
+`tools\ping-cloud.ps1` が経路の疎通確認(hello-world 1命令)であるのに対し、
+`tools\itest.ps1` は `src/meta-ops.ts` の v0.1 全命令(A〜F群)を実テナントに対して
+実行し、期待値と実測値を突き合わせて PASS/FAIL を判定するクラウド統合テストの本体。
+
+```powershell
+tools\itest.ps1
+```
+
+認証はトークンキャッシュ済みが前提(初回サインインが必要な場合は `-ResetToken` で
+`ping-cloud.ps1` と同様に対話サインインする)。主なオプション:
+
+| オプション | 内容 |
+| --- | --- |
+| `-ResetToken` | トークンキャッシュを破棄して再サインイン |
+| `-KeepLocalFiles` | 生成したローカル一時ファイル(.osts/.xlsx)を実行後も保持 |
+| `-KeepRemoteFiles` | SPO 上のテストファイルを実行後も削除しない(既定はベストエフォートで削除) |
+
+### 何をするか
+
+1. `src/meta-ops.ts` の内容をそのまま body に埋め込んだ `.osts` と、Sheet1 に実結合セル
+   (B2:C3)を含む最小 `.xlsx` をローカルに生成する
+2. SPO の `office-script-kit/` フォルダへアップロードする
+3. 命令列(シナリオ)を **5 回のフロー呼び出し**にまとめて実行する(1 回の実行での
+   フロー呼び出し回数の目安「10 回程度」を余裕を持って満たす)。シナリオ間は 5 秒空ける
+4. 各 op の実測結果(`ok`/`data`/`error`)を期待値と突き合わせ、PASS/FAIL を集計する
+5. 終了時に SPO 上のテストファイルをベストエフォートで削除する
+
+### シナリオ構成
+
+| # | シナリオ | 内容 |
+| --- | --- | --- |
+| 1 | Setup | `addSheet`/`writeRange`/`applyFormat`/`createTable`/`fillFormulaColumn`/`setFormulas`/`appendRows`/`addCellComment`/`assert`/`comment`。書式ベース入力セル検出用の青文字(`Data!A2`)・黄色塗り(`Data!B3`)、書式走査の実行時間計測用の 110 行 `Big` シート、`scanFormulaErrors` 検証用の `#DIV/0!`(`Errors!A3`)もここで用意する |
+| 2 | Timing | `getSheetSchema(Big)` を単独バッチで呼び、書式走査の実行時間を計測する |
+| 3 | Observe | `getWorkbookInfo`/`getSheetSchema`/`readRange`/`scanFormulaErrors`/`sampleRows`/`findCells`/`getLayoutMap`/`captureRangeImage` |
+| 4 | Structure/Format | 結合セルへの書き込み(成功/`MERGED_CELL` の両方)、`freezePanes`(rows/columns 同時指定)、`conditionalFormat`、`applyFormat`、`autofitColumns`、`setColumnWidth`、`renameSheet`、`insertRows`/`insertColumns`/`deleteRows`/`deleteColumns`、`addSheet`+`deleteSheet`(confirm) |
+| 5 | Analyze | `sortTable`/`filterTable`/`clearFilters`/`sortRange`/`addChart`(bar・line)。テーブルの行順を変える命令を含むため最後に実行する |
+
+最終実行(2026-08-10)は **全 91 アサーション PASS**(終了コード 0)。
+
+### 実機検証の申し送り事項への結論(T003〜T006 からの申し送り)
+
+| 申し送り事項 | 結論 |
+| --- | --- |
+| `getSheetSchema` の書式走査(`MAX_FORMAT_SCAN_CELLS = 300`)の実行時間 | 327セル中300セルで打ち切りとなる `Big` シートに対する単独呼び出しで、フロー往復込み **約35秒**(実測 35,484ms、2026-08-10)。同時に実行した17命令の Setup シナリオが14秒、8命令の Observe シナリオ(スキーマ走査以外に画像取得等も含む)が19秒だったのに対し明確に遅く、書式走査(セル単位の `getFormat()` 呼び出し)が支配的コストと判断できる。**300 という上限値は AI のインタラクティブなループ用途にはやや重い**。上限を引き下げる(例: 100〜150)か、書式ベース入力セル検出を既定で無効化し明示的なオプトインにすることを次期改善候補として記録する(本タスクでは動作確認が主目的のため値そのものは変更しない) |
+| 結合セルを含む範囲への `setValues` の実機挙動(`MERGED_CELL` 事前ブロックの妥当性) | 実結合セル(`Sheet1!B2:C3`)に対し、結合領域**全体**を含む範囲への書き込み(`B2:C3`)は成功し、結合領域の**一部だけ**を含む範囲への書き込み(`B1:C2`)は実機で正しく `MERGED_CELL` エラー(アンカーアドレスのヒント付き)になることを確認した。事前ブロックの判定ロジックは実機の挙動と一致しており妥当 |
+| `freezePanes` の rows/columns 同時指定の実機挙動 | `rows: 1, columns: 1` を同時指定すると `freezeAt(sheet.getRangeByIndexes(1, 1, 1, 1))`(=B2 セルより上・左をフリーズ)が実機でエラーなく実行できることを確認した。メタ命令のレスポンス自体にフリーズ状態を含めていないため、視覚的な結果(実際にB2より上・左がフリーズされているか)の目視確認はスコープ外(呼び出しが例外を起こさず成功することをもって確認とした) |
+| `chartType: "bar"` → `columnClustered` の妥当性 | `sourceRange` を指定した `addChart(chartType: "bar")` が実機でエラーなくチャートを生成できることを確認した(`ChartType.columnClustered` が実在の有効な値であることの間接確認)。生成されたチャートの見た目(縦棒グラフとして表示されるか等)の目視確認はスコープ外 |
+| `scanFormulaErrors` が実機のエラー値(`#DIV/0!` 等)を正しく検出するか | `setFormulas` で `"=1/0"` を書き込むと実機で実際に `#DIV/0!` に評価され(`setFormulas` のエコーバック `preview` にも実測値として反映される)、`scanFormulaErrors`(全シート走査)がそのセルを `{ sheet: "Errors", address: "Errors!A3", errorType: "#DIV/0!" }` として正しく検出することを確認した |
+
+### 実機で発見した不具合と対処
+
+`itest.ps1` の開発過程で、ローカル単体テスト(`tsc` + 自作モック)では検出できない、
+実機(Windows PowerShell 5.1 / RunScriptProdV2 / Office Scripts コンパイラ)特有の
+不具合を複数発見した。詳細な再現手順は `tasks/T007-cloud-itest/report.md` を参照。
+
+**`src/meta-ops.ts` 側の実バグ(修正済み。npm test 292件パス維持):**
+
+1. **`createTable` が `Worksheet.addTable()` にシート名接頭辞つきアドレス
+   (`range.getAddress()`、例 `"Data!A1:D4"`)を渡していた**。実機では
+   `sheet.addTable()` の呼び出し先シートに関わらず、アドレスが期待するのは
+   シート内のローカルなアドレス(接頭辞なし)であり、接頭辞つきを渡すと
+   テーブルが意図しないシート(アクティブシート側)に作成されてしまうことが
+   判明した。ローカルモックは接頭辞の有無を区別しないため検出できなかった。
+   `parsed.rangeAddress`(ローカルアドレス)を渡すよう修正した
+2. **`findTable()` が `Worksheet.getTable(name)` をシート単位の検索だと誤解していた**。
+   実機の `Worksheet.getTable(name)` はテーブル名がブック全体で一意であることを前提に、
+   呼び出したシートに関わらずブック内のどこにあるテーブルでも見つけて返す(=シート
+   固有の検索ではない)。そのため `sheets[i].getTable(name)` が見つかった時点で
+   `sheets[i]` を「所属シート」として返す実装は、常に走査順で最初にヒットしたシート
+   (先頭シートになりがち)を誤って返す不具合があった。ローカルモックの `getTable()` は
+   シート単位の検索として実装されていたため検出できなかった。真の所属シートを
+   `t.getRange().getWorksheet()` で取得するよう修正した
+
+**実機プラットフォームの制約(コーディング指針として記録):**
+
+3. **`Aliasing or assignment of Office Scripts APIs is not allowed`**: RunScriptProdV2 の
+   実行環境のリンタは、自前定義のインターフェース/オブジェクトのプロパティ経由で
+   取得した Office Scripts API オブジェクト(`Range`/`Table`/`Worksheet` 等)を、
+   **変数へ代入する**、または**別の関数の引数として渡す**とコンパイルエラーにする
+   (`ts.transpileModule` を使うローカルテストではこの制約は検出されない)。
+   実機で最小再現・切り分け済み:
+   ```typescript
+   interface Wrapped { range: ExcelScript.Range; sheetName: string; }
+   function resolveIt(...): Wrapped { ...; return { range: range, sheetName: ... }; }
+   function helper(range: ExcelScript.Range, sheetName: string): void { ... }
+
+   function main(workbook: ExcelScript.Workbook, payload: string): string {
+     const resolved = resolveIt(workbook, "A1");
+     resolved.range.getAddress();        // OK: 取得直後に直接メソッドチェーン
+     helper(resolved.range, ...);        // NG: 別関数の引数として渡す(実測で確認)
+     const r = resolved.range;           // NG: 変数へ代入する(実測で確認)
+     const range = resolveIt(...);       // これ自体は Range を返す関数の戻り値を
+     helper(range);                      // 変数に代入 → OK(自前オブジェクトの
+                                          // プロパティ経由でなければ問題ない)
+   }
+   ```
+   この制約により `src/meta-ops.ts` の `resolveWriteRange()` は `{ range, sheetName }`
+   を返す設計(`WriteTarget` インターフェース)から **`ExcelScript.Range` を直接返す**
+   設計に変更した。シート名が必要な呼び出し側は `range.getWorksheet().getName()`
+   (文字列を返すメソッドチェーンなので代入しても問題ない)をその都度呼び出す。
+   **今後 `src/meta-ops.ts` に新しいハンドラを追加する際は、Range/Table/Worksheet を
+   自前のインターフェース/オブジェクトのプロパティとして持ち回さない**(直後に
+   メソッドチェーンする分には問題ないが、変数への代入・別関数への引数渡しは避ける)
+   ことを設計指針とする
+
+**`tools/itest.ps1`(Windows PowerShell 5.1)側の不具合(修正済み):**
+
+4. **`Get-Content -Raw` の既定エンコーディング**。BOM なし UTF-8 ファイル
+   (`src/meta-ops.ts`)を `-Encoding UTF8` を指定せずに読むと、Windows PowerShell 5.1
+   はシステム既定の ANSI コードページ(日本語環境では CP932)として読み込み、日本語
+   コメントが文字化けする。文字化けした内容を .osts として実機にアップロードすると
+   コンパイルエラー(`TS1002 Unterminated string literal` 等が連鎖)になり、一見
+   「実機コンパイラの不具合」のように見えたが、原因は完全にローカル側の読み込みに
+   あった(`Get-Content -LiteralPath ... -Raw -Encoding UTF8` で解決)。**BOM なし
+   UTF-8 のソースファイルを PowerShell 5.1 で読み込む際は、常に `-Encoding UTF8` を
+   明示すること**
+5. **`ConvertTo-Json` の巨大単一文字列 + 高い `-Depth` での指数的膨張バグ**。
+   単一の文字列プロパティが大きい(`src/meta-ops.ts` は約110KB)オブジェクトを
+   `-Depth` を上げて変換すると、出力サイズが `-Depth` にほぼ指数的に比例して膨張する
+   (実測: `-Depth 3` で約15万文字のところ `-Depth 6` で約9600万文字)。回避策として
+   `System.Web.Script.Serialization.JavaScriptSerializer.Serialize(string)`
+   (単一文字列を渡す形。オブジェクトにネストさせると同じ環境で "circular reference"
+   例外になる別の不具合があるため、必ずトップレベルの文字列として個別にシリアライズ
+   してから手動で JSON を組み立てる)を使う
+6. **単項カンマ演算子なしの1行だけの2次元配列リテラルが1階層フラット化される**。
+   `@(@('x'))` は `.Count` こそ 1 だが要素が配列でなく文字列になってしまい(PowerShell
+   の配列部分式が単一のネスト配列を1階層フラット化するため)、`ConvertTo-Json` すると
+   `[["x"]]` ではなく `["x"]`(1次元)になる。1行だけの `values`/`formulas` を組み立てる
+   際は `@(, @('x'))` のように単項カンマで防ぐ
+
 ## レート制限
 
 Excel Online (Business) の「スクリプトの実行」アクションは **10 秒に 3 回まで**のレート制限が
