@@ -8,17 +8,17 @@
 
 | ID | タイトル | 状態 | エージェント |
 | --- | --- | --- | --- |
+| T008 | getSheetSchema 書式走査のオプトイン化と SPEC 追随 | 実装中 | implementer: af5780334de4ba7e3 / reviewer: - |
 ## 待機中
 
 | ID | タイトル | 依存 |
 | --- | --- | --- |
-| (候補) | getSheetSchema 書式走査の性能改善(MAX_FORMAT_SCAN_CELLS 引き下げ or 書式検出のオプトイン化。実機計測: 走査込みシナリオで 35 秒) | なし |
-| (候補) | docs/SPEC.md「既知の制約」へのエイリアシング制約の転記、v0.2 候補(createPivotTable / copySheet / namedRange / readRange ページング) | なし |
 
 ## 完了
 
 | ID | タイトル | 結果 |
 | --- | --- | --- |
+| T009 | SKILL.md(Copilot Studio 直接コネクタ前提の AI 利用ガイド)+ deploy-osts.ps1 | レビュー 2 ラウンドで OK(Round 1 must: SKILL.md への未検証注記欠落)。meta-ops.osts を SPO に配置済み(再デプロイでも scriptId 不変を実測)。Copilot Studio 側の ScriptParameters 渡りは未検証(初回は getWorkbookInfo で疎通確認を) |
 | T007 | クラウド統合テスト itest.ps1 | レビュー 1 ラウンドで OK。実テナントで 57 op・91 アサーション全 PASS(レビュアーも再実行で確認)。実機特有の不具合 6 件を発見・対処(src 実バグ 2 件修正含む) |
 | T006 | 集計・応用系(E 群)の TDD 実装 | レビュー 2 ラウンドで OK(Round 1 must: フィルタ値のワイルドカード未エスケープ)。テスト 292 件パス。v0.1 カタログ(A〜F 群)完成 |
 | T005 | 構造系 + 整形系 + getLayoutMap / captureRangeImage | レビュー 2 ラウンドで OK(Round 1 must: モックの行列シフトの条件付き書式未追従・結合領域縮小漏れ)。テスト 242 件パス。dryRun 時は confirm 不要に整理。freezePanes 合成規則・captureRangeImage 実機検証は T007 に申し送り |

@@ -114,3 +114,43 @@ Power Automate フロー(HTTP トリガー) ─┘ Excel Online (Business): ス�
 
 トークンをリセットして再サインインしたい場合は `-ResetToken` スイッチを付けて実行してください
 (例: `tools\ping-cloud.ps1 -ResetToken`)。
+
+## 6. Copilot Studio から直接呼ぶ構成(本番想定)
+
+ここまでの 1〜5 は、開発時の疎通確認・クラウド統合テスト(`tools\ping-cloud.ps1` /
+`tools\itest.ps1`)が使う **Power Automate フロー経由**の経路の構成手順だった。本番の
+想定は異なり、**Microsoft Copilot Studio のエージェントが標準コネクタ Excel Online
+(Business) の「スクリプトの実行(ビジネス)」(RunScriptProdV2)を直接呼ぶ**構成になる
+(Power Automate フローを介さない)。AI エージェント向けの使い方は `SKILL.md`(リポジトリ
+ルート)を参照。ここでは両構成の違いだけを整理する。
+
+### 開発時(Power Automate フロー経由)と本番想定(コネクタ直接呼び出し)の対比
+
+| 項目 | 開発時: Power Automate フロー経由 | 本番想定: Copilot Studio から直接呼び出し |
+| --- | --- | --- |
+| 呼び出し元 | `tools\*.ps1`(HTTP POST) | Copilot Studio エージェント(ツールとして直接) |
+| 経路 | ローカル PC → HTTP トリガー付きフロー → RunScriptProdV2 | Copilot Studio → RunScriptProdV2(直接) |
+| `scriptId` の形式 | drive item ID をそのまま(docs/TESTING.md で確定) | 同左のはず(コネクタは同じ RunScriptProdV2 アクション)だが Copilot Studio 経由での実機検証はしていない |
+| `ScriptParameters` の渡し方 | トリガー本文は `parameterJson`(**文字列型**)で受け取り、フロー内で `@json(coalesce(triggerBody()?['parameterJson'], '{}'))` により明示的に JSON へ変換してから `RunScriptProdV2` の `ScriptParameters` に渡す必要があった(変換しないと 415 エラー) | Copilot Studio のツール定義は `.osts` の `parameterInfo`(`parameterSchema`)を見て `payload` をツールの入力パラメータとして直接公開する想定。コネクタ呼び出し自体がオブジェクトとして `ScriptParameters` を組み立てるため、フロー側でやっていたような明示的な `json()` 変換は**不要なはず**(Copilot Studio 側が UI 経由でオブジェクトを渡す) |
+| 固定値 vs 可変値 | フロー定義内で `source`/`drive`/`scriptSource`/`scriptDrive`/`scriptId` を固定し、`file`/`parameterJson` を呼び出し側から渡す | ツール設定時に `scriptSource`/`scriptDrive`/`scriptId`(および通常はブック側の `source`/`drive` も)を固定値として設定し、AI が実行時に埋めるのは `file` と `payload` のみ(SKILL.md 2節参照) |
+| レート制限 | 同じ(RunScriptProdV2 呼び出し自体の制限。10 秒 3 回・1 日 1600 回) | 同じ |
+| 検証状況 | docs/TESTING.md「RunScriptProdV2 パラメータの受け渡し形式」で `payload` 往復まで含めて実機確認済み(2026-08-10) | **未検証。** Copilot Studio 側の環境構築・ツール登録が必要で、本タスク(T009)ではスコープ外とした。上記「`ScriptParameters` の渡り方」の行は Copilot Studio のツール定義の一般的な挙動からの推測であり、実機で確認していない点に注意 |
+
+### `.osts` の配置
+
+本番用の `.osts` は `tools\deploy-osts.ps1` でパッケージ・配置する
+(`office-script-kit/meta-ops.osts` が既定パス)。生成ロジックは `tools\itest.ps1` の
+`.osts` 生成(`parameterInfo` に `originalParameterOrder` を含む実機確定形式。
+docs/TESTING.md 参照)と同じものを `tools\lib\OstsBuilder.ps1` に切り出して再利用している。
+実行すると Copilot Studio のツール設定にそのまま使える `scriptSource`(サイト URL)・
+`scriptDrive`(drive ID)・`scriptId`(drive item ID)が表示される。詳細な実行結果は
+`tasks/T009-skill-md/report.md` を参照。
+
+**再デプロイ時の `scriptId` の安定性(2026-08-10 実機確認済み)**: 同一パス
+(`office-script-kit/meta-ops.osts`)への `tools\deploy-osts.ps1` の再実行(上書き
+アップロード)では、**drive item ID(scriptId)は変わらない**ことを実測で確認した
+(1回目 `itemId=01FAYADNYWWWYDZYRCVRFJYGESX76UUIGC` に対し、2回目の再デプロイでも
+同一の item ID)。したがって Copilot Studio 側に一度設定した `scriptId` は、`.osts` を
+更新するたびに設定し直す必要はない。ただし SPO 上でファイルを**削除してから再作成**した
+場合は新しい item ID が発行されるため、`.osts` の更新は必ず同じパスへの上書き
+(`tools\deploy-osts.ps1` の再実行)で行い、削除→再作成はしないこと。
