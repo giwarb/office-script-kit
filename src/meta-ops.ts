@@ -281,7 +281,9 @@ interface SheetSchema {
   rowCount: number;
   columns: SheetSchemaColumn[];
   emptyColumns: string[];
-  inputCells: SheetSchemaInputCells;
+  // T008: 書式ベースの入力セル検出は既定で実行しない(オプトイン)。既定では
+  // このフィールド自体を省略する(下の MAX_FORMAT_SCAN_CELLS のコメント参照)。
+  inputCells?: SheetSchemaInputCells;
 }
 
 // getSheetSchema の書式ベース入力セル検出で、セル単位に読み取る書式の
@@ -297,23 +299,34 @@ interface SheetSchema {
 // 固定上限を設ける。上限に達したら打ち切り、truncated: true で「全セルは
 // 見ていない」ことを AI に伝える(readRange/findCells/scanFormulaErrors の
 // truncated と同じ、エラーにせず不完全さを申告する設計)。
+//
+// T008: 実機計測(docs/TESTING.md「実機検証の申し送り事項への結論」)で
+// 300セル上限の書式走査自体がフロー往復込み約35秒かかることが判明し、AI の
+// インタラクティブなループ用途には重すぎると確認された。上限値そのものは
+// 据え置き、代わりに走査を `detectInputCells: true` 指定時のみ実行する
+// オプトインに変更した(既定 false)。既定では getCell() を一切呼ばず、
+// ヘッダ推定・型推定・行数・空列といった軽量な観察だけを返す。
 var MAX_FORMAT_SCAN_CELLS = 300;
 
 function getSheetSchema(workbook: ExcelScript.Workbook, op: MetaOp): SheetSchema {
   const sheetName = requireString(op, "sheet");
+  const detectInputCells = optionalBoolean(op, "detectInputCells", false);
   const sheet = resolveWorksheet(workbook, sheetName);
   const used = sheet.getUsedRange();
 
   if (!used) {
-    return {
+    const emptyResult: SheetSchema = {
       sheet: sheetName,
       hasData: false,
       headerRow: null,
       rowCount: 0,
       columns: [],
       emptyColumns: [],
-      inputCells: { candidates: [], scannedCells: 0, totalDataCells: 0, truncated: false },
     };
+    if (detectInputCells) {
+      emptyResult.inputCells = { candidates: [], scannedCells: 0, totalDataCells: 0, truncated: false };
+    }
+    return emptyResult;
   }
 
   const values = used.getValues();
@@ -343,50 +356,57 @@ function getSheetSchema(workbook: ExcelScript.Workbook, op: MetaOp): SheetSchema
     }
   }
 
-  // 書式ベースの入力セル検出。RangeFont/RangeFill にセル単位の一括読み取り
-  // API が無いため、Range.getCell(row, column) で 1 セルずつ読む
-  // (MAX_FORMAT_SCAN_CELLS で上限を切り、超えたら truncated: true)。
-  const dataRowCount = values.length - dataStart;
-  const totalDataCells = dataRowCount * colCount;
-  const candidates: SheetSchemaInputCell[] = [];
-  let scanned = 0;
-  let scanLimitReached = false;
-  for (let r = dataStart; r < values.length && !scanLimitReached; r++) {
-    for (let c = 0; c < colCount; c++) {
-      if (scanned >= MAX_FORMAT_SCAN_CELLS) {
-        scanLimitReached = true;
-        break;
-      }
-      scanned++;
-      const cell = used.getCell(r, c);
-      const format = cell.getFormat();
-      const reasons: string[] = [];
-      if (isBlueFontColor(format.getFont().getColor())) {
-        reasons.push("blueFont");
-      }
-      if (isHighlightFill(format.getFill().getColor())) {
-        reasons.push("fill");
-      }
-      if (reasons.length > 0) {
-        candidates.push({ address: cellAddress(sheetName, rowIndex0 + r, colIndex0 + c), reasons: reasons });
-      }
-    }
-  }
-
-  return {
+  const result: SheetSchema = {
     sheet: sheetName,
     hasData: true,
     headerRow: headerDetected ? rowIndex0 + 1 : null,
     rowCount: dataValues.length,
     columns: columns,
     emptyColumns: emptyColumns,
-    inputCells: {
+  };
+
+  // 書式ベースの入力セル検出は detectInputCells: true のときのみ実行する
+  // (既定 false。理由は MAX_FORMAT_SCAN_CELLS 直前のコメント参照)。
+  // RangeFont/RangeFill にセル単位の一括読み取り API が無いため、
+  // Range.getCell(row, column) で 1 セルずつ読む
+  // (MAX_FORMAT_SCAN_CELLS で上限を切り、超えたら truncated: true)。
+  if (detectInputCells) {
+    const dataRowCount = values.length - dataStart;
+    const totalDataCells = dataRowCount * colCount;
+    const candidates: SheetSchemaInputCell[] = [];
+    let scanned = 0;
+    let scanLimitReached = false;
+    for (let r = dataStart; r < values.length && !scanLimitReached; r++) {
+      for (let c = 0; c < colCount; c++) {
+        if (scanned >= MAX_FORMAT_SCAN_CELLS) {
+          scanLimitReached = true;
+          break;
+        }
+        scanned++;
+        const cell = used.getCell(r, c);
+        const format = cell.getFormat();
+        const reasons: string[] = [];
+        if (isBlueFontColor(format.getFont().getColor())) {
+          reasons.push("blueFont");
+        }
+        if (isHighlightFill(format.getFill().getColor())) {
+          reasons.push("fill");
+        }
+        if (reasons.length > 0) {
+          candidates.push({ address: cellAddress(sheetName, rowIndex0 + r, colIndex0 + c), reasons: reasons });
+        }
+      }
+    }
+
+    result.inputCells = {
       candidates: candidates,
       scannedCells: scanned,
       totalDataCells: totalDataCells,
       truncated: scanned < totalDataCells,
-    },
-  };
+    };
+  }
+
+  return result;
 }
 
 /** ヘッダ行推定: 行内に空でないセルが1つ以上あり、かつ空でないセルが全て文字列なら「ヘッダ行らしい」と判定する。 */

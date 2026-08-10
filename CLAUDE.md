@@ -10,6 +10,7 @@ AI レディな Excel メタ命令セット(Office Scripts インタプリタ)�
 - クラウドテストは Power Automate HTTP トリガー経由(tools/*.ps1)。SPO へのファイル配置は Graph API
 - **公開リポジトリ**。テナント固有値(URL・ID・sig・トークン・エンドポイント)をコミットしない。実設定は office-script-kit.settings.json(gitignore 済)、書式は office-script-kit.settings.sample.json
 - .ps1 は UTF-8 BOM 付きで保存し、Windows PowerShell 5.1 互換で書く
+- クラウド(SPO)上のファイル削除は「自セッションで作成したファイル」か本リポジトリのテストツールの命名パターン(`itest-*` / `ping-cloud-test-*` 等)に合致するものに限る。**ツール実行が権限で拒否された操作を、スクリプトへのラップ等の別経路で再試行しない**(拒否は報告して停止する)
 
 ## 詳細ドキュメント(作業前に該当箇所を読むこと)
 

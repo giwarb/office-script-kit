@@ -23,7 +23,9 @@
                      setFormulas/appendRows/addCellComment/assert/comment
                      (書式ベース入力セル検出用の青文字・塗り、書式走査の実行時間計測用の
                      Big シート、scanFormulaErrors 検証用の #DIV/0! も同時に用意する)
-      2. Timing   — getSheetSchema(Big) を単独バッチで呼び、実行時間を計測する
+      2. Timing   — getSheetSchema(Big) を detectInputCells:true(従来どおりの書式走査)と
+                     既定(走査なし)の2バッチに分けて呼び、実行時間を計測・比較する
+                     (T008: 書式走査はオプトイン化されたため既定パスの高速性を確認する)
       3. Observe  — getWorkbookInfo/getSheetSchema/readRange/scanFormulaErrors/
                      sampleRows/findCells/getLayoutMap/captureRangeImage
       4. Structure/Format — 結合セルへの書き込み(成功/MERGED_CELL の両方)、
@@ -590,20 +592,44 @@ try {
     Start-Sleep -Seconds 5
 
     # ===== シナリオ2: Timing(getSheetSchema の書式走査の実行時間計測) =====
+    # T008: 書式走査(inputCells)はオプトイン化した(既定 detectInputCells: false)。
+    # 従来どおりの計測(detectInputCells: true)に加えて、既定(走査なし)が
+    # 高速に返ることも別バッチで確認する。
     $ops2 = @(
-        [ordered]@{ id = 'schemaBig'; op = 'getSheetSchema'; sheet = 'Big' }
+        [ordered]@{ id = 'schemaBig'; op = 'getSheetSchema'; sheet = 'Big'; detectInputCells = $true }
     )
-    $s2 = Invoke-OskScenario -Name 'Timing (getSheetSchema Big)' -Ops $ops2
+    $s2 = Invoke-OskScenario -Name 'Timing (getSheetSchema Big, detectInputCells:true)' -Ops $ops2
     if ($s2) {
-        $schemaBigR = Test-OskOpOk $s2 'schemaBig' 'getSheetSchema(Big) が成功'
+        $schemaBigR = Test-OskOpOk $s2 'schemaBig' 'getSheetSchema(Big, detectInputCells:true) が成功'
         if ($schemaBigR) {
             Test-OskAssert 'inputCells.truncated が true(327セル > 上限300)' ($schemaBigR.data.inputCells.truncated -eq $true)
             Test-OskAssert 'inputCells.scannedCells が 300' ($schemaBigR.data.inputCells.scannedCells -eq 300) "actual=$($schemaBigR.data.inputCells.scannedCells)"
             Test-OskAssert 'inputCells.totalDataCells が 327' ($schemaBigR.data.inputCells.totalDataCells -eq 327) "actual=$($schemaBigR.data.inputCells.totalDataCells)"
             Test-OskAssert 'rowCount が 109' ($schemaBigR.data.rowCount -eq 109)
         }
-        $script:TimingNotes.Add("getSheetSchema(300セル書式走査込み、327セル中300で打ち切り): フロー呼び出し全体(ネットワーク往復込み) $($s2.ElapsedMs) ms")
-        Write-Host "  [TIMING] getSheetSchema(Big, 300セル走査): $($s2.ElapsedMs) ms(フロー往復込み)" -ForegroundColor Yellow
+        $script:TimingNotes.Add("getSheetSchema(detectInputCells:true, 300セル書式走査込み、327セル中300で打ち切り): フロー呼び出し全体(ネットワーク往復込み) $($s2.ElapsedMs) ms")
+        Write-Host "  [TIMING] getSheetSchema(Big, detectInputCells:true, 300セル走査): $($s2.ElapsedMs) ms(フロー往復込み)" -ForegroundColor Yellow
+    }
+
+    Start-Sleep -Seconds 5
+
+    # ===== シナリオ2b: Timing(getSheetSchema 既定 = 書式走査なしの高速パス確認) =====
+    $ops2b = @(
+        [ordered]@{ id = 'schemaBigDefault'; op = 'getSheetSchema'; sheet = 'Big' }
+    )
+    $s2b = Invoke-OskScenario -Name 'Timing (getSheetSchema Big, default no scan)' -Ops $ops2b
+    if ($s2b) {
+        $schemaBigDefaultR = Test-OskOpOk $s2b 'schemaBigDefault' 'getSheetSchema(Big, 既定) が成功'
+        if ($schemaBigDefaultR) {
+            $hasInputCells = @($schemaBigDefaultR.data.PSObject.Properties.Name) -contains 'inputCells'
+            Test-OskAssert '既定(detectInputCells 省略)では inputCells フィールドを含まない' (-not $hasInputCells) "data=$($schemaBigDefaultR.data | ConvertTo-Json -Compress)"
+            Test-OskAssert '既定でも rowCount は 109(ヘッダ・型推定は書式走査なしでも従来どおり)' ($schemaBigDefaultR.data.rowCount -eq 109)
+        }
+        $script:TimingNotes.Add("getSheetSchema(既定、書式走査なし): フロー呼び出し全体(ネットワーク往復込み) $($s2b.ElapsedMs) ms")
+        Write-Host "  [TIMING] getSheetSchema(Big, 既定・走査なし): $($s2b.ElapsedMs) ms(フロー往復込み)" -ForegroundColor Yellow
+        if ($s2) {
+            Test-OskAssert '既定(書式走査なし)は detectInputCells:true より明確に高速(70%未満の所要時間)' ($s2b.ElapsedMs -lt ($s2.ElapsedMs * 0.7)) "detect=$($s2.ElapsedMs)ms default=$($s2b.ElapsedMs)ms"
+        }
     }
 
     Start-Sleep -Seconds 5
@@ -611,7 +637,7 @@ try {
     # ===== シナリオ3: Observe(観察系一式) =====
     $ops3 = @(
         [ordered]@{ id = 'wbInfo'; op = 'getWorkbookInfo' }
-        [ordered]@{ id = 'schemaData'; op = 'getSheetSchema'; sheet = 'Data' }
+        [ordered]@{ id = 'schemaData'; op = 'getSheetSchema'; sheet = 'Data'; detectInputCells = $true }
         [ordered]@{ id = 'readData'; op = 'readRange'; target = 'Data!A1:F4'; mode = 'both' }
         [ordered]@{ id = 'scanErr'; op = 'scanFormulaErrors' }
         [ordered]@{ id = 'sample'; op = 'sampleRows'; table = 'SalesTable'; count = 3; position = 'head' }

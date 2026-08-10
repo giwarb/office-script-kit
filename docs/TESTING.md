@@ -177,8 +177,10 @@ tools\itest.ps1
 1. `src/meta-ops.ts` の内容をそのまま body に埋め込んだ `.osts` と、Sheet1 に実結合セル
    (B2:C3)を含む最小 `.xlsx` をローカルに生成する
 2. SPO の `office-script-kit/` フォルダへアップロードする
-3. 命令列(シナリオ)を **5 回のフロー呼び出し**にまとめて実行する(1 回の実行での
+3. 命令列(シナリオ)を **6 回のフロー呼び出し**にまとめて実行する(1 回の実行での
    フロー呼び出し回数の目安「10 回程度」を余裕を持って満たす)。シナリオ間は 5 秒空ける
+   (T008: `getSheetSchema` の書式走査オプトイン化に伴い、Timing シナリオを
+   `detectInputCells: true` 版と既定〈走査なし〉版の2回に分割したため 5→6 回に増えた)
 4. 各 op の実測結果(`ok`/`data`/`error`)を期待値と突き合わせ、PASS/FAIL を集計する
 5. 終了時に SPO 上のテストファイルをベストエフォートで削除する
 
@@ -187,18 +189,21 @@ tools\itest.ps1
 | # | シナリオ | 内容 |
 | --- | --- | --- |
 | 1 | Setup | `addSheet`/`writeRange`/`applyFormat`/`createTable`/`fillFormulaColumn`/`setFormulas`/`appendRows`/`addCellComment`/`assert`/`comment`。書式ベース入力セル検出用の青文字(`Data!A2`)・黄色塗り(`Data!B3`)、書式走査の実行時間計測用の 110 行 `Big` シート、`scanFormulaErrors` 検証用の `#DIV/0!`(`Errors!A3`)もここで用意する |
-| 2 | Timing | `getSheetSchema(Big)` を単独バッチで呼び、書式走査の実行時間を計測する |
-| 3 | Observe | `getWorkbookInfo`/`getSheetSchema`/`readRange`/`scanFormulaErrors`/`sampleRows`/`findCells`/`getLayoutMap`/`captureRangeImage` |
+| 2 | Timing(detectInputCells:true) | `getSheetSchema(Big, detectInputCells: true)` を単独バッチで呼び、従来どおりの書式走査(300セル上限)の実行時間を計測する |
+| 2b | Timing(既定) | `getSheetSchema(Big)`(`detectInputCells` 省略 = false)を単独バッチで呼び、書式走査なしの既定パスが `inputCells` を含まず高速に返ることを確認する |
+| 3 | Observe | `getWorkbookInfo`/`getSheetSchema`(`detectInputCells: true`)/`readRange`/`scanFormulaErrors`/`sampleRows`/`findCells`/`getLayoutMap`/`captureRangeImage` |
 | 4 | Structure/Format | 結合セルへの書き込み(成功/`MERGED_CELL` の両方)、`freezePanes`(rows/columns 同時指定)、`conditionalFormat`、`applyFormat`、`autofitColumns`、`setColumnWidth`、`renameSheet`、`insertRows`/`insertColumns`/`deleteRows`/`deleteColumns`、`addSheet`+`deleteSheet`(confirm) |
 | 5 | Analyze | `sortTable`/`filterTable`/`clearFilters`/`sortRange`/`addChart`(bar・line)。テーブルの行順を変える命令を含むため最後に実行する |
 
-最終実行(2026-08-10)は **全 91 アサーション PASS**(終了コード 0)。
+最終実行(2026-08-10)は **全 91 アサーション PASS**(終了コード 0)。T008(`getSheetSchema` の
+`detectInputCells` オプトイン化に伴うシナリオ構成変更)後の再実行(2026-08-11)は
+**全 95 アサーション PASS**(終了コード 0)。
 
 ### 実機検証の申し送り事項への結論(T003〜T006 からの申し送り)
 
 | 申し送り事項 | 結論 |
 | --- | --- |
-| `getSheetSchema` の書式走査(`MAX_FORMAT_SCAN_CELLS = 300`)の実行時間 | 327セル中300セルで打ち切りとなる `Big` シートに対する単独呼び出しで、フロー往復込み **約35秒**(実測 35,484ms、2026-08-10)。同時に実行した17命令の Setup シナリオが14秒、8命令の Observe シナリオ(スキーマ走査以外に画像取得等も含む)が19秒だったのに対し明確に遅く、書式走査(セル単位の `getFormat()` 呼び出し)が支配的コストと判断できる。**300 という上限値は AI のインタラクティブなループ用途にはやや重い**。上限を引き下げる(例: 100〜150)か、書式ベース入力セル検出を既定で無効化し明示的なオプトインにすることを次期改善候補として記録する(本タスクでは動作確認が主目的のため値そのものは変更しない) |
+| `getSheetSchema` の書式走査(`MAX_FORMAT_SCAN_CELLS = 300`)の実行時間 | 327セル中300セルで打ち切りとなる `Big` シートに対する単独呼び出しで、フロー往復込み **約35秒**(実測 35,484ms、2026-08-10)。同時に実行した17命令の Setup シナリオが14秒、8命令の Observe シナリオ(スキーマ走査以外に画像取得等も含む)が19秒だったのに対し明確に遅く、書式走査(セル単位の `getFormat()` 呼び出し)が支配的コストと判断できる。**300 という上限値は AI のインタラクティブなループ用途にはやや重い**。上限を引き下げる(例: 100〜150)か、書式ベース入力セル検出を既定で無効化し明示的なオプトインにすることを次期改善候補として記録する(本タスクでは動作確認が主目的のため値そのものは変更しない)。**T008 で対応: `detectInputCells?: boolean`(既定 false)を追加し、書式走査をオプトイン化した。上限値(300)はオプトイン時のコストとして許容範囲のため据え置き。既定の高速パスは `tools\itest.ps1` シナリオ2で実測確認する(docs/SPEC.md「既知の制約」参照)** |
 | 結合セルを含む範囲への `setValues` の実機挙動(`MERGED_CELL` 事前ブロックの妥当性) | 実結合セル(`Sheet1!B2:C3`)に対し、結合領域**全体**を含む範囲への書き込み(`B2:C3`)は成功し、結合領域の**一部だけ**を含む範囲への書き込み(`B1:C2`)は実機で正しく `MERGED_CELL` エラー(アンカーアドレスのヒント付き)になることを確認した。事前ブロックの判定ロジックは実機の挙動と一致しており妥当 |
 | `freezePanes` の rows/columns 同時指定の実機挙動 | `rows: 1, columns: 1` を同時指定すると `freezeAt(sheet.getRangeByIndexes(1, 1, 1, 1))`(=B2 セルより上・左をフリーズ)が実機でエラーなく実行できることを確認した。メタ命令のレスポンス自体にフリーズ状態を含めていないため、視覚的な結果(実際にB2より上・左がフリーズされているか)の目視確認はスコープ外(呼び出しが例外を起こさず成功することをもって確認とした) |
 | `chartType: "bar"` → `columnClustered` の妥当性 | `sourceRange` を指定した `addChart(chartType: "bar")` が実機でエラーなくチャートを生成できることを確認した(`ChartType.columnClustered` が実在の有効な値であることの間接確認)。生成されたチャートの見た目(縦棒グラフとして表示されるか等)の目視確認はスコープ外 |
@@ -284,6 +289,27 @@ tools\itest.ps1
    の配列部分式が単一のネスト配列を1階層フラット化するため)、`ConvertTo-Json` すると
    `[["x"]]` ではなく `["x"]`(1次元)になる。1行だけの `values`/`formulas` を組み立てる
    際は `@(, @('x'))` のように単項カンマで防ぐ
+
+**運用上の注意(T008 で観測。コードの不具合ではない):**
+
+7. **前回実行の後片付けが失敗して残った SPO 上のテストファイル(Excel Online の
+   セッションロック中)が、後続実行のフロー呼び出しを遅延させることがある**。T008 の
+   実機再検証で、`getSheetSchema(detectInputCells: true)`(300セル書式走査、T007では
+   単独で約35秒)を含むシナリオが2回連続でゲートウェイタイムアウト(HTTP 504、約120秒
+   で打ち切り)になった。直前の2回の実行がいずれも `office-script-kit/` フォルダ配下に
+   セッションロック中(423)のテストブック(`itest-workbook-<タイムスタンプ>.xlsx`)を
+   残したまま終了しており、Graph API 経由でそれらを削除(ロックが自然に切れた後に
+   `DELETE /drives/{driveId}/root:/{path}` で削除)してから再実行したところ、同じ
+   シナリオが約36秒で正常完了した。**確証はないが、同一サイト/ドライブ内に残った
+   セッションロック中のテストブックが Excel Online 側のリソース競合を招き、後続の
+   スクリプト実行を遅延させた可能性がある。** `itest.ps1` は終了時に SPO 上のテスト
+   ファイルをベストエフォートで削除するが、Excel Online 側のセッションロックが解けて
+   いないと削除に失敗し警告のみで継続する仕様のため、**削除に失敗した場合は当該
+   ファイルのパスを控えておき、次回実行前に(ロックが自然に切れるのを待ってから)
+   手動で削除することを推奨する**。削除対象は「自分がそのセッションで作成した
+   ファイル」または `itest-*` / `ping-cloud-test-*` など本リポジトリのツールが生成する
+   命名パターンに一致するものに限定し、それ以外(他のテナント利用者のファイル等)は
+   誤って削除しないこと。
 
 ## レート制限
 

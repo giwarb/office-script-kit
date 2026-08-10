@@ -51,7 +51,7 @@
 | op | パラメータ | 返却データ |
 |---|---|---|
 | `getWorkbookInfo` | なし | シート一覧(名前・可視性・usedRange寸法)、テーブル一覧(名前・所属シート・範囲)、定義名 |
-| `getSheetSchema` | `sheet` | ヘッダ行推定、各列の型推定(number/text/date/mixed)、行数、空列位置、**書式ベースの入力セル検出**(青文字・黄色塗り等の慣習を検出し「編集して良さそうなセル」候補を返す) |
+| `getSheetSchema` | `sheet`, `detectInputCells`?(default **false**) | ヘッダ行推定、各列の型推定(number/text/date/mixed)、行数、空列位置は常に返す。**書式ベースの入力セル検出**(青文字・黄色塗り等の慣習を検出し「編集して良さそうなセル」候補を返す)は `detectInputCells: true` のときのみ実行し `inputCells` を返す(既定 false では走査せず、フィールド自体を省略する。理由は「既知の制約」参照) |
 | `readRange` | `target`, `mode`("values"\|"formulas"\|"both"), `maxCells`? | 2次元配列。上限超過時はエラーではなく先頭N行+`truncated: true`。**modeのデフォルトは"both"**(値と数式は別物であり、AIは両方見ないと構造を誤解する) |
 | `scanFormulaErrors` | `sheet`? (省略時全シート) | `#NAME?` `#REF!` `#VALUE!` `#DIV/0!` 等のエラー値セル一覧(アドレス+エラー種別、上限100件)。**書き込みバッチの締めに必ず実行する検証命令** |
 | `sampleRows` | `sheet` or `table`, `count`(default 5), `position`("head"\|"tail"\|"random") | ヘッダ+サンプル行 |
@@ -172,9 +172,13 @@ function dispatch(wb: ExcelScript.Workbook, op: Op, opts?: Options): unknown {
 - 命令追加は後方互換(既存パラメータの意味を変えない)。`version` はエンベロープに常に含める
 - 追加候補は「AIが失敗したときのログ」から拾う。事前に網羅しようとしない(YAGNI)
 - v0.2候補: `createPivotTable` / `copySheet` / `namedRange` 操作 / `readRange` のページング
+- v0.2候補(開発中に見送った項目): `filterTable` のbetween(value配列受け)、`clearRange` のhyperlinks系、`getLayoutMap` の罫線4辺判定
 
 ## 既知の制約
 
 - Power Automate経由: 入出力ペイロード上限とタイムアウト(長時間実行は分割バッチに)
 - Office Scriptsはセルアクセス毎の同期コストが高いため、ハンドラ実装では `getValues()` / `setValues()` の一括操作を厳守
 - 数式は言語設定依存の関数名差異に注意(A1形式・英語関数名で統一)
+- **Office Scripts実機のリンタ制約(T007で確定)**: API オブジェクト(`Range`/`Worksheet`/`Table` 等)を自前のインターフェース/オブジェクトのプロパティ経由で受け渡しする際、**変数へ代入する**、または**別の関数の引数として渡す**とコンパイルエラー(`Aliasing or assignment of Office Scripts APIs is not allowed`)になる。取得直後のメソッドチェーンで書くこと(自前オブジェクトの外で変数に代入した Range を関数に渡すのは問題ない)。ローカルの `tsc` ベースのテストではこの制約を検出できない。詳細は docs/TESTING.md 参照
+- `getMergedAreas()` は結合領域が512を超えるレンジに対しては失敗する(実機側の上限。呼び出し元でのハンドリングはしていない)
+- セル単位の書式(フォント色・塗り色等)を一括取得するbulk APIがExcelScriptには無いため、書式ベースの走査(`getSheetSchema` の `detectInputCells`)は `Range.getCell()` によるセル単位ループが唯一の手段でコストが高い。そのためオプトイン(既定false)+上限件数(`MAX_FORMAT_SCAN_CELLS = 300`)付きで提供する
